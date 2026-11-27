@@ -1,0 +1,851 @@
+use crate::model::wide;
+use serde::{Deserialize, Serialize};
+use std::{
+    env,
+    ffi::{OsStr, c_void},
+    fmt, fs,
+    io::{self, Read, Write},
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::{self, Child, Command, Stdio},
+    ptr::{null, null_mut},
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HANDLE,
+        WAIT_OBJECT_0,
+    },
+    Networking::WinHttp::*,
+    Security::Cryptography::{
+        BCRYPT_SHA256_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, BCryptHash,
+    },
+    Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        MoveFileExW,
+    },
+    System::Threading::{
+        CreateMutexW, OpenMutexW, OpenProcess, PROCESS_SYNCHRONIZE, SYNCHRONIZATION_SYNCHRONIZE,
+        WaitForSingleObject,
+    },
+    UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+};
+
+const API_HOST: &str = "api.github.com";
+const REPOSITORY: &str = "Smikee7/yolo4ka";
+const RELEASES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
+pub const RELEASE_PAGE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest");
+const ASSET: &str = "elochka.exe";
+const MAX_ASSET: u32 = 32 * 1024 * 1024;
+const CHECK_INTERVAL: i64 = 24 * 60 * 60;
+const LOCK: &str = "Local\\Elochka.Updating";
+const STAGE_PREFIX: &str = ".elochka-update-";
+const HELPER: &str = "update-helper.exe";
+const PAYLOAD: &str = "download.exe";
+const BACKUP: &str = "previous.exe";
+const APPLY: &str = "--elochka-apply-update";
+const RESTART: &str = "--elochka-after-update";
+const READY: &[u8] = b"ELOCHKA-UPDATE-READY\n";
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct Version(u32, u32, u32);
+
+impl Version {
+    fn parse(input: &str) -> Option<Self> {
+        let mut parts = input.split('.');
+        let mut part = || {
+            let text = parts.next()?;
+            if text.is_empty()
+                || !text.bytes().all(|byte| byte.is_ascii_digit())
+                || text.len() > 1 && text.starts_with('0')
+            {
+                return None;
+            }
+            text.parse().ok()
+        };
+        let version = Self(part()?, part()?, part()?);
+        parts.next().is_none().then_some(version)
+    }
+
+    fn current() -> Self {
+        Self::parse(env!("CARGO_PKG_VERSION")).expect("three-part application version")
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, format: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(format, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Release {
+    pub version: Version,
+    size: u32,
+    digest: [u8; 32],
+}
+
+impl Release {
+    fn download_url(self) -> String {
+        format!("{RELEASES}/download/v{}/{}", self.version, ASSET)
+    }
+
+    fn is_installable(self) -> bool {
+        self.version > Version::current() && (1..=MAX_ASSET).contains(&self.size)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub automatic: bool,
+    pub checked_at: Option<i64>,
+    pub available: Option<Release>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            automatic: true,
+            checked_at: None,
+            available: None,
+        }
+    }
+}
+
+impl Preferences {
+    pub fn due(&self, now: i64) -> bool {
+        self.automatic
+            && self.checked_at.is_none_or(|checked| {
+                checked > now || now.saturating_sub(checked) >= CHECK_INTERVAL
+            })
+    }
+
+    pub fn available(&self) -> Option<Release> {
+        self.available.filter(|release| release.is_installable())
+    }
+}
+
+pub enum Work {
+    Checked {
+        manual: bool,
+        result: io::Result<Option<Release>>,
+    },
+    Installed(io::Result<()>),
+}
+
+pub fn start(job: impl FnOnce() -> Work + Send + 'static) -> io::Result<Receiver<Work>> {
+    let (send, result) = mpsc::channel();
+    thread::Builder::new()
+        .name("elochka-update".into())
+        .spawn(move || {
+            let _ = send.send(job());
+        })?;
+    Ok(result)
+}
+
+#[derive(Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Deserialize)]
+struct GitHubAsset {
+    name: String,
+    state: String,
+    size: u32,
+    digest: Option<String>,
+    browser_download_url: String,
+}
+
+pub fn check() -> io::Result<Option<Release>> {
+    let url = format!("https://{API_HOST}/repos/{REPOSITORY}/releases/latest");
+    let body = http_get(&url, 512 * 1024, true)?;
+    parse_release(&body, Version::current())
+}
+
+fn parse_release(bytes: &[u8], current: Version) -> io::Result<Option<Release>> {
+    let source: GitHubRelease = serde_json::from_slice(bytes)?;
+    if source.draft || source.prerelease {
+        return Ok(None);
+    }
+    let version = source
+        .tag_name
+        .strip_prefix('v')
+        .and_then(Version::parse)
+        .ok_or_else(|| problem("В релизе GitHub указан неподдерживаемый номер версии."))?;
+    if version <= current {
+        return Ok(None);
+    }
+    let mut assets = source.assets.iter().filter(|asset| asset.name == ASSET);
+    let asset = assets
+        .next()
+        .filter(|asset| {
+            assets.next().is_none()
+                && asset.state == "uploaded"
+                && (1..=MAX_ASSET).contains(&asset.size)
+        })
+        .ok_or_else(|| problem("В релизе GitHub нет подходящего elochka.exe."))?;
+    let digest = asset
+        .digest
+        .as_deref()
+        .and_then(|value| value.strip_prefix("sha256:"))
+        .and_then(decode_digest)
+        .ok_or_else(|| problem("В релизе GitHub нет контрольной суммы SHA-256."))?;
+    let release = Release {
+        version,
+        size: asset.size,
+        digest,
+    };
+    if asset.browser_download_url != release.download_url() {
+        return Err(problem(
+            "Адрес файла обновления не совпадает с адресом релиза.",
+        ));
+    }
+    Ok(Some(release))
+}
+
+fn decode_digest(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut digest = [0; 32];
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(digest)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    use fmt::Write;
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
+fn verify(bytes: &[u8], expected_digest: [u8; 32]) -> io::Result<()> {
+    let mut digest = [0; 32];
+    let status = unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            null(),
+            0,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            digest.as_mut_ptr(),
+            digest.len() as u32,
+        )
+    };
+    if status != 0 {
+        return Err(problem("Windows не смогла вычислить SHA-256."));
+    }
+    if digest != expected_digest {
+        return Err(problem("Контрольная сумма файла обновления не совпала."));
+    }
+    Ok(())
+}
+
+fn problem(message: &str) -> io::Error {
+    io::Error::other(message)
+}
+
+struct HttpHandle(*mut c_void);
+
+impl HttpHandle {
+    fn new(handle: *mut c_void) -> io::Result<Self> {
+        if handle.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(handle))
+        }
+    }
+}
+
+impl Drop for HttpHandle {
+    fn drop(&mut self) {
+        unsafe { WinHttpCloseHandle(self.0) };
+    }
+}
+
+fn win32(status: i32) -> io::Result<()> {
+    if status == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn https_target(url: &str, metadata: bool) -> io::Result<(&str, &str)> {
+    let (host, path) = url
+        .strip_prefix("https://")
+        .and_then(|address| address.split_once('/'))
+        .filter(|(host, path)| {
+            !path
+                .bytes()
+                .any(|byte| byte <= b' ' || matches!(byte, b'\\' | b'#'))
+                && if metadata {
+                    *host == API_HOST
+                } else {
+                    matches!(
+                        *host,
+                        "github.com"
+                            | "release-assets.githubusercontent.com"
+                            | "objects.githubusercontent.com"
+                    )
+                }
+        })
+        .ok_or_else(|| problem("GitHub перенаправил запрос на неподдерживаемый адрес."))?;
+    Ok((host, path))
+}
+
+fn http_get(url: &str, limit: usize, metadata: bool) -> io::Result<Vec<u8>> {
+    let agent = wide(concat!("Elochka/", env!("CARGO_PKG_VERSION")));
+    let session = HttpHandle::new(unsafe {
+        WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        )
+    })?;
+    win32(unsafe { WinHttpSetTimeouts(session.0, 10_000, 12_000, 12_000, 18_000) })?;
+    let headers = if metadata {
+        wide("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n")
+    } else {
+        wide("Accept: application/octet-stream\r\n")
+    };
+    let deadline = Instant::now() + Duration::from_secs(65);
+    let mut url = url.to_owned();
+    for _ in 0..4 {
+        let (host, path) = https_target(&url, metadata)?;
+        let connection = HttpHandle::new(unsafe {
+            WinHttpConnect(
+                session.0,
+                wide(host).as_ptr(),
+                INTERNET_DEFAULT_HTTPS_PORT,
+                0,
+            )
+        })?;
+        let path = wide(&format!("/{path}"));
+        let request = HttpHandle::new(unsafe {
+            WinHttpOpenRequest(
+                connection.0,
+                null(),
+                path.as_ptr(),
+                null(),
+                null(),
+                null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        })?;
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        win32(unsafe {
+            WinHttpSetOption(
+                request.0,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                (&raw const policy).cast(),
+                size_of::<u32>() as u32,
+            )
+        })?;
+        win32(unsafe {
+            WinHttpSendRequest(request.0, headers.as_ptr(), u32::MAX, null(), 0, 0, 0)
+        })?;
+        win32(unsafe { WinHttpReceiveResponse(request.0, null_mut()) })?;
+        let mut status = 0u32;
+        let mut length = size_of::<u32>() as u32;
+        win32(unsafe {
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                (&raw mut status).cast(),
+                &mut length,
+                null_mut(),
+            )
+        })?;
+        if status == 200 {
+            return read_response(&request, limit, deadline);
+        }
+        if !metadata && matches!(status, 301 | 302 | 303 | 307 | 308) {
+            url = redirect(&request)?;
+            continue;
+        }
+        return Err(problem(&format!("GitHub вернул HTTP {status}.")));
+    }
+    Err(problem(
+        "Слишком много перенаправлений при загрузке обновления.",
+    ))
+}
+
+fn redirect(request: &HttpHandle) -> io::Result<String> {
+    let mut value = [0u16; 4096];
+    let mut bytes = size_of_val(&value) as u32;
+    win32(unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_LOCATION,
+            null(),
+            value.as_mut_ptr().cast(),
+            &mut bytes,
+            null_mut(),
+        )
+    })?;
+    let length = (bytes as usize / 2).min(value.len());
+    let end = value[..length]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(length);
+    String::from_utf16(&value[..end]).map_err(io::Error::other)
+}
+
+fn read_response(request: &HttpHandle, limit: usize, deadline: Instant) -> io::Result<Vec<u8>> {
+    let mut response = Vec::new();
+    let mut buffer = [0u8; 32 * 1024];
+    while Instant::now() < deadline {
+        let mut read = 0;
+        win32(unsafe {
+            WinHttpReadData(
+                request.0,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                &mut read,
+            )
+        })?;
+        if read == 0 {
+            return Ok(response);
+        }
+        if response.len() + read as usize > limit {
+            return Err(problem("Файл обновления превышает ожидаемый размер."));
+        }
+        response.extend_from_slice(&buffer[..read as usize]);
+    }
+    Err(problem("Истекло время загрузки обновления."))
+}
+
+struct ProcessHandle(HANDLE);
+
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+pub fn launching_update() -> bool {
+    let lock = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide(LOCK).as_ptr()) };
+    if lock.is_null() {
+        false
+    } else {
+        drop(ProcessHandle(lock));
+        true
+    }
+}
+
+fn lock_update() -> io::Result<ProcessHandle> {
+    unsafe {
+        let handle = CreateMutexW(null(), 0, wide(LOCK).as_ptr());
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let existing = GetLastError() == ERROR_ALREADY_EXISTS;
+        let lock = ProcessHandle(handle);
+        if existing {
+            Err(problem("Обновление уже выполняется."))
+        } else {
+            Ok(lock)
+        }
+    }
+}
+
+fn wait_process(pid: u32) -> io::Result<()> {
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    let handle = ProcessHandle(handle);
+    let result = unsafe { WaitForSingleObject(handle.0, 45_000) };
+    if result == WAIT_OBJECT_0 {
+        Ok(())
+    } else {
+        Err(problem(
+            "Предыдущий процесс «Ёлочки» не завершился вовремя.",
+        ))
+    }
+}
+
+fn make_stage(parent: &Path) -> io::Result<PathBuf> {
+    let mut nonce = [0; 12];
+    if unsafe {
+        BCryptGenRandom(
+            null_mut(),
+            nonce.as_mut_ptr(),
+            nonce.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    } != 0
+    {
+        return Err(problem("Не удалось создать папку обновления."));
+    }
+    let folder = parent.join(format!("{STAGE_PREFIX}{}", encode_hex(&nonce)));
+    fs::create_dir(&folder)?;
+    Ok(folder)
+}
+
+fn valid_stage(folder: &Path, exe: &Path) -> bool {
+    folder.is_absolute()
+        && exe.is_absolute()
+        && folder.parent() == exe.parent()
+        && folder
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|name| name.strip_prefix(STAGE_PREFIX))
+            .is_some_and(|nonce| nonce.len() == 24 && nonce.bytes().all(|b| b.is_ascii_hexdigit()))
+        && fs::symlink_metadata(folder).is_ok_and(|metadata| {
+            metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        })
+}
+
+fn clean_stage(folder: &Path) {
+    for name in [PAYLOAD, BACKUP, HELPER] {
+        let _ = fs::remove_file(folder.join(name));
+    }
+    let _ = fs::remove_dir(folder);
+}
+
+pub fn install(release: Release) -> io::Result<()> {
+    if !release.is_installable() {
+        return Err(problem("Версия обновления больше не подходит."));
+    }
+    let bytes = http_get(&release.download_url(), release.size as usize, false)?;
+    if bytes.len() != release.size as usize {
+        return Err(problem("Не удалось скачать файл обновления целиком."));
+    }
+    verify(&bytes, release.digest)?;
+    stage_and_launch(&bytes, release.digest)
+}
+
+fn stage_and_launch(bytes: &[u8], digest: [u8; 32]) -> io::Result<()> {
+    let exe = env::current_exe()?;
+    let parent = exe
+        .parent()
+        .ok_or_else(|| problem("Папка «Ёлочки» не найдена."))?;
+    let folder = make_stage(parent)?;
+    let result = (|| {
+        let mut payload = fs::File::create_new(folder.join(PAYLOAD))?;
+        payload.write_all(bytes)?;
+        payload.sync_all()?;
+        drop(payload);
+        let helper = folder.join(HELPER);
+        fs::copy(&exe, &helper)?;
+        let mut child = Command::new(helper)
+            .arg(APPLY)
+            .arg(&exe)
+            .arg(process::id().to_string())
+            .arg(encode_hex(&digest))
+            .current_dir(parent)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        await_ready(&mut child)
+    })();
+    if result.is_err() {
+        clean_stage(&folder);
+    }
+    result
+}
+
+fn ready() -> io::Result<()> {
+    let mut output = io::stdout().lock();
+    output.write_all(READY)?;
+    output.flush()
+}
+
+fn await_ready(child: &mut Child) -> io::Result<()> {
+    let mut output = child
+        .stdout
+        .take()
+        .ok_or_else(|| problem("Нет связи с новым процессом."))?;
+    let (send, result) = mpsc::channel();
+    thread::spawn(move || {
+        let mut marker = [0; READY.len()];
+        let live = output.read_exact(&mut marker).is_ok() && marker == READY;
+        let _ = send.send(live);
+    });
+    if result.recv_timeout(START_TIMEOUT) == Ok(true) {
+        Ok(())
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(problem("Новый процесс «Ёлочки» не подтвердил запуск."))
+    }
+}
+
+fn replace_file(replacement: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let terminated = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let source = terminated(replacement);
+    let target = terminated(target);
+    win32(unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            target.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    })
+}
+
+fn restart(exe: &Path, folder: &Path, confirm: bool) -> io::Result<()> {
+    let mut command = Command::new(exe);
+    command
+        .arg(RESTART)
+        .arg(folder)
+        .arg(process::id().to_string())
+        .arg(if confirm { "ready" } else { "cleanup" })
+        .current_dir(
+            exe.parent()
+                .ok_or_else(|| problem("Папка «Ёлочки» не найдена."))?,
+        )
+        .stdin(Stdio::null())
+        .stdout(if confirm {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::null());
+    let mut child = command.spawn()?;
+    if confirm {
+        await_ready(&mut child)?;
+    }
+    Ok(())
+}
+
+fn apply(exe: &Path, pid: u32, digest: [u8; 32]) -> io::Result<()> {
+    let helper = env::current_exe()?;
+    let folder = helper
+        .parent()
+        .ok_or_else(|| problem("Папка обновления не найдена."))?;
+    if helper.file_name() != Some(OsStr::new(HELPER)) || !valid_stage(folder, exe) || pid == 0 {
+        return Err(problem("Недопустимая папка обновления."));
+    }
+    let _lock = lock_update()?;
+    let payload = folder.join(PAYLOAD);
+    let backup = folder.join(BACKUP);
+    let mut bytes = Vec::new();
+    fs::File::open(&payload)?
+        .take(u64::from(MAX_ASSET) + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_ASSET as usize {
+        return Err(problem("Файл обновления превышает допустимый размер."));
+    }
+    verify(&bytes, digest)?;
+    fs::copy(exe, &backup)?;
+    ready()?;
+    let result = finish_install(exe, folder, &payload, &backup, pid);
+    if let Err(error) = &result {
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                wide(&format!("Не удалось установить обновление.\n{error}")).as_ptr(),
+                wide("Ёлочка").as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    result
+}
+
+fn finish_install(
+    exe: &Path,
+    folder: &Path,
+    payload: &Path,
+    backup: &Path,
+    pid: u32,
+) -> io::Result<()> {
+    wait_process(pid)?;
+    if let Err(error) = replace_file(payload, exe) {
+        restart(exe, folder, false)?;
+        return Err(error);
+    }
+    if let Err(error) = restart(exe, folder, true) {
+        if let Err(rollback) = replace_file(backup, exe) {
+            return Err(problem(&format!(
+                "Не удалось запустить новую версию и восстановить предыдущую.\n\
+                 Предыдущий файл сохранён в {}.\n{rollback}",
+                backup.display()
+            )));
+        }
+        restart(exe, folder, false)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub enum Startup {
+    Normal,
+    Apply(io::Result<()>),
+    Restart {
+        folder: PathBuf,
+        helper: u32,
+        confirm: bool,
+    },
+}
+
+impl Startup {
+    pub fn from_args() -> Self {
+        let mut args = env::args_os().skip(1);
+        let Some(argument) = args.next() else {
+            return Self::Normal;
+        };
+        let read_pid = |value: std::ffi::OsString| value.to_str()?.parse::<u32>().ok();
+        if argument == APPLY {
+            let mut apply_args = || -> Option<_> {
+                let exe = PathBuf::from(args.next()?);
+                let pid = read_pid(args.next()?)?;
+                let digest = decode_digest(args.next()?.to_str()?)?;
+                args.next().is_none().then_some((exe, pid, digest))
+            };
+            return Self::Apply(
+                apply_args()
+                    .ok_or_else(|| problem("Недопустимые параметры обновления."))
+                    .and_then(|(exe, pid, digest)| apply(&exe, pid, digest)),
+            );
+        }
+        if argument == RESTART {
+            let mut restart_args = || -> Option<_> {
+                let folder = PathBuf::from(args.next()?);
+                let helper = read_pid(args.next()?)?;
+                let confirm = match args.next()?.to_str()? {
+                    "ready" => true,
+                    "cleanup" => false,
+                    _ => return None,
+                };
+                let exe = env::current_exe().ok()?;
+                (args.next().is_none() && helper != 0 && valid_stage(&folder, &exe)).then_some(
+                    Self::Restart {
+                        folder,
+                        helper,
+                        confirm,
+                    },
+                )
+            };
+            return restart_args().unwrap_or(Self::Normal);
+        }
+        Self::Normal
+    }
+
+    pub fn started(&self) -> io::Result<()> {
+        if let Self::Restart {
+            folder,
+            helper,
+            confirm,
+        } = self
+        {
+            if *confirm {
+                ready()?;
+            }
+            let folder = folder.clone();
+            let helper = *helper;
+            thread::spawn(move || {
+                if wait_process(helper).is_ok() {
+                    clean_stage(&folder);
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const HASH: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn release() -> Value {
+        json!({
+            "tag_name": "v0.5.10",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{
+                "name": "elochka.exe",
+                "state": "uploaded",
+                "size": 3,
+                "digest": format!("sha256:{HASH}"),
+                "browser_download_url": format!("{RELEASES}/download/v0.5.10/elochka.exe")
+            }]
+        })
+    }
+
+    fn parse(value: &Value) -> io::Result<Option<Release>> {
+        parse_release(&serde_json::to_vec(value)?, Version(0, 5, 2))
+    }
+
+    #[test]
+    fn selects_only_newer_stable_releases() {
+        let mut document = release();
+        assert_eq!(
+            parse(&document).unwrap().unwrap().version,
+            Version(0, 5, 10)
+        );
+        document["tag_name"] = json!("v0.5.1");
+        assert!(parse(&document).unwrap().is_none());
+        document["tag_name"] = json!("v0.6.0-beta");
+        document["prerelease"] = json!(true);
+        assert!(parse(&document).unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_unknown_urls_and_unverifiable_or_oversized_assets() {
+        let mut document = release();
+        document["assets"][0]["browser_download_url"] = json!("https://example.org/app.exe");
+        assert!(parse(&document).is_err());
+        document = release();
+        document["assets"][0]["digest"] = Value::Null;
+        assert!(parse(&document).is_err());
+        document = release();
+        document["assets"][0]["size"] = json!(MAX_ASSET + 1);
+        assert!(parse(&document).is_err());
+        assert!(https_target("http://github.com/file", false).is_err());
+        assert!(https_target("https://github.com@invalid.test/file", false).is_err());
+        assert!(https_target("https://github.com.invalid.test/file", false).is_err());
+        assert!(https_target("https://release-assets.githubusercontent.com/file", false).is_ok());
+    }
+
+    #[test]
+    fn verifies_the_downloaded_bytes_with_windows_sha256() {
+        let digest = decode_digest(HASH).unwrap();
+        assert!(verify(b"abc", digest).is_ok());
+        assert!(verify(b"abcd", digest).is_err());
+    }
+
+    #[test]
+    fn automatic_checks_follow_the_last_attempt_and_can_be_disabled() {
+        let mut options = Preferences::default();
+        assert!(options.due(10));
+        options.checked_at = Some(10);
+        assert!(!options.due(10 + CHECK_INTERVAL - 1));
+        assert!(options.due(10 + CHECK_INTERVAL));
+        options.automatic = false;
+        assert!(!options.due(10 + CHECK_INTERVAL));
+    }
+}

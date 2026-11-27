@@ -837,6 +837,7 @@ pub struct Settings {
     pub squirrel: SquirrelMode,
     pub squirrel_days: BTreeSet<String>,
     pub dark_settings: bool,
+    pub updates: crate::updates::Preferences,
 }
 
 impl Default for Settings {
@@ -880,6 +881,7 @@ impl Default for Settings {
             squirrel: SquirrelMode::Off,
             squirrel_days: BTreeSet::new(),
             dark_settings: false,
+            updates: Default::default(),
         }
     }
 }

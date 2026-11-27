@@ -6,6 +6,7 @@ mod model;
 mod platform;
 mod snow;
 mod squirrel;
+mod updates;
 
 use art::Assets;
 use chrono::{DateTime, Datelike, Duration as CalendarDuration, Local};
@@ -22,6 +23,7 @@ use std::{
     mem::size_of,
     path::PathBuf,
     ptr::{null, null_mut},
+    sync::mpsc::{Receiver, TryRecvError},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -40,6 +42,7 @@ const CLOCK_TIMER: usize = 1;
 const GLOW_TIMER: usize = 2;
 const EFFECT_TIMER: usize = 3;
 const SQUIRREL_TIMER: usize = 4;
+const UPDATE_TIMER: usize = 5;
 const MENU_SETTINGS: u32 = 1;
 const MENU_POSITION: u32 = 2;
 const MENU_VISIBILITY: u32 = 3;
@@ -49,7 +52,9 @@ const MENU_QUIT: u32 = 6;
 const MENU_HIDE_HOUR: u32 = 7;
 const MENU_FEED: u32 = 8;
 const MENU_UPDATES: u32 = 9;
-const RELEASE_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest");
+const MENU_AUTO_UPDATE: u32 = 10;
+const MENU_RELEASE_PAGE: u32 = 11;
+const MENU_CHECK_UPDATE: u32 = 12;
 const CLASS_TREE: &str = "Elochka.Desktop";
 const CLASS_EFFECT: &str = "Elochka.Effect";
 const CLASS_SQUIRREL: &str = "Elochka.Squirrel";
@@ -314,10 +319,14 @@ pub(crate) struct App {
     last: Option<(usize, Instant)>,
     effect: Option<Effect>,
     pub(crate) editor: Option<editor::Editor>,
+    update_work: Option<Receiver<updates::Work>>,
 }
 
 impl App {
-    fn run() -> Result<(), Box<dyn Error>> {
+    fn run(startup: &updates::Startup) -> Result<(), Box<dyn Error>> {
+        if matches!(startup, updates::Startup::Normal) && updates::launching_update() {
+            return Ok(());
+        }
         unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let lock = unsafe { CreateMutexW(null(), 0, wide("Local\\Elochka.Desktop").as_ptr()) };
         if lock.is_null() {
@@ -393,6 +402,7 @@ impl App {
             last: None,
             effect: None,
             editor: None,
+            update_work: None,
         };
         app.restore_clock();
         APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -405,7 +415,9 @@ impl App {
                 app.save();
                 app.open_editor();
             }
+            app.check_updates_if_due(Local::now().timestamp());
         });
+        startup.started()?;
         let mut message = MSG::default();
         loop {
             let result = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
@@ -1094,6 +1106,7 @@ impl App {
 
     fn clock(&mut self) {
         let now = Local::now();
+        self.check_updates_if_due(now.timestamp());
         let due = |event: Option<Scheduled>| event.filter(|event| event.at <= now);
         if let Some(event) = due(self.next) {
             let slot = &mut self.fired[event.index];
@@ -1166,6 +1179,9 @@ impl App {
     fn update_tray(&self) {
         let now = Local::now();
         let mut tooltip = format!("Ёлочка · {}", countdown(now, self.settings.detailed));
+        if let Some(release) = self.settings.updates.available() {
+            tooltip.push_str(&format!("\nОбновление до v{}", release.version));
+        }
         if let Some(until) = self.hidden_until {
             let left = until
                 .saturating_duration_since(Instant::now())
@@ -1206,6 +1222,169 @@ impl App {
             *target = source;
         }
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    }
+
+    fn update_notice(&self, message: &str, warning: bool, automatic: bool) {
+        let mut data = self.tray_data();
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = if warning { NIIF_WARNING } else { NIIF_INFO };
+        if automatic {
+            data.dwInfoFlags |= NIIF_RESPECT_QUIET_TIME;
+        }
+        for (target, source) in data.szInfoTitle[..63]
+            .iter_mut()
+            .zip("Ёлочка".encode_utf16())
+        {
+            *target = source;
+        }
+        for (target, source) in data.szInfo[..255].iter_mut().zip(message.encode_utf16()) {
+            *target = source;
+        }
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    }
+
+    fn start_update_work(&mut self, job: impl FnOnce() -> updates::Work + Send + 'static) -> bool {
+        if self.update_work.is_some() {
+            return false;
+        }
+        match updates::start(job) {
+            Ok(work) => {
+                self.update_work = Some(work);
+                unsafe { SetTimer(self.window, UPDATE_TIMER, 250, None) };
+                true
+            }
+            Err(error) => {
+                self.update_notice(
+                    &format!("Не удалось начать проверку обновлений.\n{error}"),
+                    true,
+                    false,
+                );
+                false
+            }
+        }
+    }
+
+    fn check_updates_if_due(&mut self, now: i64) {
+        if self.settings.updates.due(now) {
+            self.check_updates(false);
+        }
+    }
+
+    fn check_updates(&mut self, manual: bool) {
+        if self.start_update_work(move || updates::Work::Checked {
+            manual,
+            result: updates::check(),
+        }) {
+            self.settings.updates.checked_at = Some(Local::now().timestamp());
+            self.save();
+        }
+    }
+
+    fn poll_update(&mut self) {
+        let Some(work) = self.update_work.as_ref() else {
+            return;
+        };
+        let result = work.try_recv();
+        if matches!(result, Err(TryRecvError::Empty)) {
+            return;
+        }
+        self.update_work = None;
+        unsafe { KillTimer(self.window, UPDATE_TIMER) };
+        match result {
+            Ok(updates::Work::Checked {
+                manual,
+                result: Ok(available),
+            }) => {
+                let previous = self.settings.updates.available();
+                self.settings.updates.available = available;
+                self.save();
+                self.update_tray();
+                if let Some(release) = available {
+                    if manual || previous.is_none_or(|old| old.version != release.version) {
+                        self.update_notice(
+                            &format!(
+                                "Доступна версия {}. В меню трея выберите «Обновить до v{}».",
+                                release.version, release.version
+                            ),
+                            false,
+                            !manual,
+                        );
+                    }
+                } else if manual {
+                    self.update_notice("Установлена последняя версия.", false, false);
+                }
+            }
+            Ok(updates::Work::Checked {
+                manual: true,
+                result: Err(error),
+            }) => {
+                self.update_notice(
+                    &format!("Не удалось проверить обновления.\n{error}"),
+                    true,
+                    false,
+                );
+            }
+            Ok(updates::Work::Installed(Ok(()))) => {
+                if self.editing_position {
+                    self.set_position_editing(false);
+                }
+                unsafe { PostQuitMessage(0) };
+            }
+            Ok(updates::Work::Installed(Err(error))) => {
+                self.update_notice(
+                    &format!("Не удалось установить обновление.\n{error}"),
+                    true,
+                    false,
+                );
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.update_notice("Проверка обновлений прервалась.", true, false)
+            }
+            _ => {}
+        }
+    }
+
+    fn update_menu(&self, menu: HMENU) {
+        unsafe {
+            let submenu = CreatePopupMenu();
+            if submenu.is_null() {
+                return;
+            }
+            let item = |id: u32, text: &str, flags: u32| {
+                AppendMenuW(submenu, flags | MF_STRING, id as usize, wide(text).as_ptr());
+            };
+            let available = self.settings.updates.available();
+            let active = self.update_work.is_some();
+            let action = if active {
+                "Выполняется…".into()
+            } else if let Some(release) = available {
+                format!("Обновить до v{}", release.version)
+            } else {
+                "Проверить сейчас".into()
+            };
+            item(MENU_UPDATES, &action, if active { MF_GRAYED } else { 0 });
+            if available.is_some() && !active {
+                item(MENU_CHECK_UPDATE, "Проверить сейчас", 0);
+            }
+            item(
+                MENU_AUTO_UPDATE,
+                "Проверять раз в день",
+                if self.settings.updates.automatic {
+                    MF_CHECKED
+                } else {
+                    0
+                },
+            );
+            item(MENU_RELEASE_PAGE, "Открыть GitHub Releases…", 0);
+            let title = if let Some(release) = available {
+                format!("Обновления · доступна v{}", release.version)
+            } else {
+                concat!("Обновления · v", env!("CARGO_PKG_VERSION")).into()
+            };
+            if AppendMenuW(menu, MF_POPUP, submenu as usize, wide(&title).as_ptr()) == 0 {
+                DestroyMenu(submenu);
+            }
+        }
     }
 
     fn menu(&mut self) {
@@ -1273,11 +1452,7 @@ impl App {
                 MF_STRING,
             );
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            item(
-                MENU_UPDATES,
-                concat!("Обновления · v", env!("CARGO_PKG_VERSION"), "…"),
-                MF_STRING,
-            );
+            self.update_menu(menu);
             item(MENU_QUIT, "Выйти", MF_STRING);
             let mut point = POINT::default();
             GetCursorPos(&mut point);
@@ -1302,11 +1477,32 @@ impl App {
     fn command(&mut self, command: u32) {
         match command {
             MENU_SETTINGS => self.open_editor(),
-            MENU_UPDATES => unsafe {
+            MENU_UPDATES => {
+                if let Some(release) = self.settings.updates.available() {
+                    if self.start_update_work(move || {
+                        updates::Work::Installed(updates::install(release))
+                    }) {
+                        self.update_notice(
+                            "Скачиваю обновление. После проверки ёлочка перезапустится.",
+                            false,
+                            false,
+                        );
+                    }
+                } else {
+                    self.check_updates(true);
+                }
+            }
+            MENU_AUTO_UPDATE => {
+                self.settings.updates.automatic = !self.settings.updates.automatic;
+                self.save();
+                self.check_updates_if_due(Local::now().timestamp());
+            }
+            MENU_CHECK_UPDATE => self.check_updates(true),
+            MENU_RELEASE_PAGE => unsafe {
                 ShellExecuteW(
                     self.window,
                     wide("open").as_ptr(),
-                    wide(RELEASE_URL).as_ptr(),
+                    wide(updates::RELEASE_PAGE).as_ptr(),
                     null(),
                     null(),
                     SW_SHOWNORMAL,
@@ -1798,6 +1994,7 @@ unsafe extern "system" fn tree_proc(
                 GLOW_TIMER => app.refresh_tree(false),
                 EFFECT_TIMER => app.effect_tick(),
                 SQUIRREL_TIMER => app.squirrel_tick(),
+                UPDATE_TIMER => app.poll_update(),
                 _ => {}
             },
             WM_TIMECHANGE | WM_POWERBROADCAST => {
@@ -1863,7 +2060,14 @@ unsafe extern "system" fn tree_proc(
 }
 
 fn main() {
-    if let Err(error) = App::run() {
+    let startup = updates::Startup::from_args();
+    if let updates::Startup::Apply(result) = startup {
+        if let Err(error) = result {
+            eprintln!("Ошибка обновления «Ёлочки»: {error}");
+        }
+        return;
+    }
+    if let Err(error) = App::run(&startup) {
         eprintln!("Ошибка запуска «Ёлочки»: {error}");
         unsafe {
             MessageBoxW(
