@@ -37,6 +37,11 @@ const API_HOST: &str = "api.github.com";
 const REPOSITORY: &str = "Smikee7/yolo4ka";
 const RELEASES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
 pub const RELEASE_PAGE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest");
+const CHECKSUM_LINK: &str = concat!(
+    env!("CARGO_PKG_REPOSITORY"),
+    "/releases/latest/download/elochka.exe.sha256"
+);
+const VERSIONED_DOWNLOAD: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/download/v");
 const ASSET: &str = "elochka.exe";
 const MAX_ASSET: u32 = 32 * 1024 * 1024;
 const CHECK_INTERVAL: i64 = 24 * 60 * 60;
@@ -94,7 +99,7 @@ impl Release {
     }
 
     fn is_installable(self) -> bool {
-        self.version > Version::current() && (1..=MAX_ASSET).contains(&self.size)
+        self.version > Version::current() && self.size <= MAX_ASSET
     }
 }
 
@@ -165,9 +170,72 @@ struct GitHubAsset {
 }
 
 pub fn check() -> io::Result<Option<Release>> {
+    check_version(Version::current())
+}
+
+fn check_version(current: Version) -> io::Result<Option<Release>> {
     let url = format!("https://{API_HOST}/repos/{REPOSITORY}/releases/latest");
-    let body = http_get(&url, 512 * 1024, true)?;
-    parse_release(&body, Version::current())
+    match http_get(&url, 512 * 1024, true).and_then(|body| parse_release(&body, current)) {
+        Ok(release) => Ok(release),
+        Err(api_error) => check_public_release(current).map_err(|page_error| {
+            problem(&format!(
+                "Не удалось получить версию с GitHub.\n{api_error}\n{page_error}"
+            ))
+        }),
+    }
+}
+
+fn check_public_release(current: Version) -> io::Result<Option<Release>> {
+    let session = http_session()?;
+    let response = match send_request(&session, CHECKSUM_LINK, "HEAD", false) {
+        Ok(response) if (502..=504).contains(&response.status) => {
+            drop(response);
+            send_request(&session, CHECKSUM_LINK, "HEAD", false)?
+        }
+        Err(error) if retryable(&error) => send_request(&session, CHECKSUM_LINK, "HEAD", false)?,
+        result => result?,
+    };
+    if !is_redirect(response.status) {
+        return Err(problem(&format!(
+            "Файл контрольной суммы на GitHub вернул HTTP {}.",
+            response.status
+        )));
+    }
+    let version = parse_checksum_location(&redirect(&response.request)?)?;
+    if version <= current {
+        return Ok(None);
+    }
+    let mut release = Release {
+        version,
+        // The checksum file does not supply the size of the executable.
+        size: 0,
+        digest: [0; 32],
+    };
+    let checksum = http_get(&format!("{}.sha256", release.download_url()), 1024, false)?;
+    release.digest = parse_checksum(&checksum)?;
+    Ok(Some(release))
+}
+
+fn parse_checksum_location(location: &str) -> io::Result<Version> {
+    let prefix = VERSIONED_DOWNLOAD
+        .strip_prefix("https://github.com")
+        .expect("GitHub download path");
+    location
+        .strip_prefix("https://github.com")
+        .unwrap_or(location)
+        .strip_prefix(prefix)
+        .and_then(|tail| tail.strip_suffix("/elochka.exe.sha256"))
+        .and_then(Version::parse)
+        .ok_or_else(|| problem("GitHub не указал подходящий тег файла обновления."))
+}
+
+fn parse_checksum(bytes: &[u8]) -> io::Result<[u8; 32]> {
+    let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
+    let mut tokens = text.split_whitespace();
+    let digest = tokens.next().and_then(decode_digest);
+    digest
+        .filter(|_| tokens.next() == Some(ASSET) && tokens.next().is_none())
+        .ok_or_else(|| problem("Контрольная сумма релиза GitHub имеет неверный формат."))
 }
 
 fn parse_release(bytes: &[u8], current: Version) -> io::Result<Option<Release>> {
@@ -306,7 +374,7 @@ fn https_target(url: &str, metadata: bool) -> io::Result<(&str, &str)> {
     Ok((host, path))
 }
 
-fn http_get(url: &str, limit: usize, metadata: bool) -> io::Result<Vec<u8>> {
+fn http_session() -> io::Result<HttpHandle> {
     let agent = wide(concat!("Elochka/", env!("CARGO_PKG_VERSION")));
     let session = HttpHandle::new(unsafe {
         WinHttpOpen(
@@ -318,68 +386,95 @@ fn http_get(url: &str, limit: usize, metadata: bool) -> io::Result<Vec<u8>> {
         )
     })?;
     win32(unsafe { WinHttpSetTimeouts(session.0, 10_000, 12_000, 12_000, 18_000) })?;
+    Ok(session)
+}
+
+struct Response {
+    request: HttpHandle,
+    _connection: HttpHandle,
+    status: u32,
+}
+
+fn send_request(
+    session: &HttpHandle,
+    url: &str,
+    method: &str,
+    metadata: bool,
+) -> io::Result<Response> {
     let headers = if metadata {
         wide("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n")
     } else {
         wide("Accept: application/octet-stream\r\n")
     };
+    let (host, path) = https_target(url, metadata)?;
+    let connection = HttpHandle::new(unsafe {
+        WinHttpConnect(
+            session.0,
+            wide(host).as_ptr(),
+            INTERNET_DEFAULT_HTTPS_PORT,
+            0,
+        )
+    })?;
+    let path = wide(&format!("/{path}"));
+    let request = HttpHandle::new(unsafe {
+        WinHttpOpenRequest(
+            connection.0,
+            wide(method).as_ptr(),
+            path.as_ptr(),
+            null(),
+            null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    })?;
+    let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    win32(unsafe {
+        WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&raw const policy).cast(),
+            size_of::<u32>() as u32,
+        )
+    })?;
+    win32(unsafe { WinHttpSendRequest(request.0, headers.as_ptr(), u32::MAX, null(), 0, 0, 0) })?;
+    win32(unsafe { WinHttpReceiveResponse(request.0, null_mut()) })?;
+    let mut status = 0u32;
+    let mut length = size_of::<u32>() as u32;
+    win32(unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&raw mut status).cast(),
+            &mut length,
+            null_mut(),
+        )
+    })?;
+    Ok(Response {
+        request,
+        _connection: connection,
+        status,
+    })
+}
+
+fn is_redirect(status: u32) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn http_get(url: &str, limit: usize, metadata: bool) -> io::Result<Vec<u8>> {
+    let session = http_session()?;
     let deadline = Instant::now() + Duration::from_secs(65);
     let mut url = url.to_owned();
     for _ in 0..4 {
-        let (host, path) = https_target(&url, metadata)?;
-        let connection = HttpHandle::new(unsafe {
-            WinHttpConnect(
-                session.0,
-                wide(host).as_ptr(),
-                INTERNET_DEFAULT_HTTPS_PORT,
-                0,
-            )
-        })?;
-        let path = wide(&format!("/{path}"));
-        let request = HttpHandle::new(unsafe {
-            WinHttpOpenRequest(
-                connection.0,
-                null(),
-                path.as_ptr(),
-                null(),
-                null(),
-                null(),
-                WINHTTP_FLAG_SECURE,
-            )
-        })?;
-        let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        win32(unsafe {
-            WinHttpSetOption(
-                request.0,
-                WINHTTP_OPTION_REDIRECT_POLICY,
-                (&raw const policy).cast(),
-                size_of::<u32>() as u32,
-            )
-        })?;
-        win32(unsafe {
-            WinHttpSendRequest(request.0, headers.as_ptr(), u32::MAX, null(), 0, 0, 0)
-        })?;
-        win32(unsafe { WinHttpReceiveResponse(request.0, null_mut()) })?;
-        let mut status = 0u32;
-        let mut length = size_of::<u32>() as u32;
-        win32(unsafe {
-            WinHttpQueryHeaders(
-                request.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                null(),
-                (&raw mut status).cast(),
-                &mut length,
-                null_mut(),
-            )
-        })?;
-        if status == 200 {
-            return read_response(&request, limit, deadline);
+        let response = send_request(&session, &url, "GET", metadata)?;
+        if response.status == 200 {
+            return read_response(&response.request, limit, deadline);
         }
-        if !metadata && matches!(status, 301 | 302 | 303 | 307 | 308) {
-            url = redirect(&request)?;
+        if !metadata && is_redirect(response.status) {
+            url = redirect(&response.request)?;
             continue;
         }
-        return Err(problem(&format!("GitHub вернул HTTP {status}.")));
+        return Err(problem(&format!("GitHub вернул HTTP {}.", response.status)));
     }
     Err(problem(
         "Слишком много перенаправлений при загрузке обновления.",
@@ -529,12 +624,34 @@ pub fn install(release: Release) -> io::Result<()> {
     if !release.is_installable() {
         return Err(problem("Версия обновления больше не подходит."));
     }
-    let bytes = http_get(&release.download_url(), release.size as usize, false)?;
-    if bytes.len() != release.size as usize {
+    let limit = if release.size == 0 {
+        MAX_ASSET
+    } else {
+        release.size
+    };
+    let bytes = download(release, limit)?;
+    if bytes.is_empty() || release.size != 0 && bytes.len() != release.size as usize {
         return Err(problem("Не удалось скачать файл обновления целиком."));
     }
     verify(&bytes, release.digest)?;
     stage_and_launch(&bytes, release.digest)
+}
+
+fn download(release: Release, limit: u32) -> io::Result<Vec<u8>> {
+    let url = release.download_url();
+    match http_get(&url, limit as usize, false) {
+        Err(error) if retryable(&error) => http_get(&url, limit as usize, false),
+        result => result,
+    }
+}
+
+fn retryable(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| {
+        matches!(
+            code as u32,
+            ERROR_WINHTTP_TIMEOUT | ERROR_WINHTTP_CANNOT_CONNECT | ERROR_WINHTTP_CONNECTION_ERROR
+        )
+    })
 }
 
 fn stage_and_launch(bytes: &[u8], digest: [u8; 32]) -> io::Result<()> {
@@ -836,6 +953,39 @@ mod tests {
         let digest = decode_digest(HASH).unwrap();
         assert!(verify(b"abc", digest).is_ok());
         assert!(verify(b"abcd", digest).is_err());
+    }
+
+    #[test]
+    fn public_release_fallback_requires_the_project_tag_and_asset_checksum() {
+        assert_eq!(
+            parse_checksum_location(&format!("{VERSIONED_DOWNLOAD}0.5.10/elochka.exe.sha256"))
+                .unwrap(),
+            Version(0, 5, 10)
+        );
+        assert_eq!(
+            parse_checksum_location(
+                "/Smikee7/yolo4ka/releases/download/v0.5.10/elochka.exe.sha256"
+            )
+            .unwrap(),
+            Version(0, 5, 10)
+        );
+        assert!(
+            parse_checksum_location(
+                "https://invalid.test/Smikee7/yolo4ka/releases/download/v0.5.10/elochka.exe.sha256"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_checksum_location(
+                "/Smikee7/yolo4ka/releases/download/v0.5.10-beta/elochka.exe.sha256"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            parse_checksum(format!("{HASH}  elochka.exe\r\n").as_bytes()).unwrap(),
+            decode_digest(HASH).unwrap()
+        );
+        assert!(parse_checksum(format!("{HASH}  other.exe\n").as_bytes()).is_err());
     }
 
     #[test]
