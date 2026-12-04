@@ -1,4 +1,4 @@
-mod squirrel_jump;
+mod squirrel_sprites;
 
 use crate::model::{
     Design, Garland, Lights, Ornament, OrnamentKind, Silhouette, Stand, Strand, Theme, Topper,
@@ -23,7 +23,7 @@ pub struct Assets {
     ornaments: [RgbaImage; OrnamentKind::ALL.len()],
     trees: [OnceCell<RgbaImage>; 2],
     squirrels: [OnceCell<RgbaImage>; 4],
-    squirrel_jump: squirrel_jump::SquirrelJump,
+    squirrel_sprites: squirrel_sprites::SquirrelSprites,
     toppers: [OnceCell<RgbaImage>; Topper::ALL.len() - 1],
     stands: [OnceCell<RgbaImage>; 3],
 }
@@ -111,7 +111,7 @@ impl Assets {
             ornaments,
             trees: Default::default(),
             squirrels: Default::default(),
-            squirrel_jump: Default::default(),
+            squirrel_sprites: Default::default(),
             toppers: Default::default(),
             stands: Default::default(),
         })
@@ -141,10 +141,15 @@ impl Assets {
         imageops::resize(&middle, side, side, imageops::FilterType::Nearest)
     }
 
-    pub fn classic_squirrel_jump(&self, width: u32, height: u32, frame: u32) -> PositionedSprite {
+    pub fn classic_squirrel(
+        &self,
+        width: u32,
+        height: u32,
+        pose: crate::squirrel::ClassicPose,
+    ) -> PositionedSprite {
         let tree_y = tree_top(height);
-        self.squirrel_jump
-            .sprite(frame, width, height - tree_y, tree_y)
+        self.squirrel_sprites
+            .sprite(pose, width, height - tree_y, tree_y)
     }
 
     pub fn squirrel(

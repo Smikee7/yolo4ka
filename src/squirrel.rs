@@ -5,9 +5,13 @@ use crate::{
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::RECT;
 
-pub(crate) const CLASSIC_JUMP_FRAMES: u32 = 36;
+const CLASSIC_JUMP_FRAMES: u32 = 36;
 const CLASSIC_JUMP_FPS: u128 = 24;
 const CLASSIC_JUMP_START_MS: u128 = 200;
+const CLASSIC_LANDING_MS: u128 = CLASSIC_JUMP_START_MS + 1500;
+const PERCH_FPS: u128 = 12;
+const FEED_PICKUP_FRAMES: u32 = 6;
+const FEED_CHEW_FRAMES: u32 = 8;
 
 const REQUESTS: &[&str] = &[
     "Орехи где,\nЛебовски?",
@@ -77,6 +81,21 @@ pub enum Mood {
     Exploring,
     Hungry,
     Eating,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassicClip {
+    Jump,
+    Wait,
+    FeedStart,
+    FeedLand,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClassicPose {
+    pub route: usize,
+    pub clip: ClassicClip,
+    pub frame: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -201,26 +220,48 @@ impl Squirrel {
         self.visit.is_some()
     }
 
-    pub fn classic_jump_frame(
+    pub fn classic_pose(
         &self,
         theme: Theme,
         silhouette: Silhouette,
         now: Instant,
-    ) -> Option<u32> {
+    ) -> Option<ClassicPose> {
         let visit = self.visit.as_ref()?;
-        if theme != Theme::Classic
-            || silhouette != Silhouette::Spruce
-            || visit.stay
-            || visit.route != 0
-            || visit.mood != Mood::Exploring
-            || now >= visit.end
-        {
+        if theme != Theme::Classic || silhouette != Silhouette::Spruce || now >= visit.end {
             return None;
         }
-        let elapsed = (now - visit.start)
-            .as_millis()
-            .saturating_sub(CLASSIC_JUMP_START_MS);
-        Some((elapsed * CLASSIC_JUMP_FPS / 1000).min(u128::from(CLASSIC_JUMP_FRAMES - 1)) as u32)
+        let elapsed = now.saturating_duration_since(visit.start).as_millis();
+        let perch_frame = |ms| (ms * PERCH_FPS / 1000) as u32;
+        let feed_frame = |ms| {
+            let frame = perch_frame(ms);
+            // After picking up the acorn, only repeat the chewing section.
+            if frame < FEED_PICKUP_FRAMES {
+                frame
+            } else {
+                FEED_PICKUP_FRAMES + (frame - FEED_PICKUP_FRAMES) % FEED_CHEW_FRAMES
+            }
+        };
+        let (clip, frame) = match (visit.mood, visit.stay) {
+            (Mood::Hungry, _) | (Mood::Exploring, true) => {
+                (ClassicClip::Wait, perch_frame(elapsed) % 12)
+            }
+            (Mood::Eating, true) => (ClassicClip::FeedStart, feed_frame(elapsed)),
+            (Mood::Eating, false) if elapsed >= CLASSIC_LANDING_MS => (
+                ClassicClip::FeedLand,
+                feed_frame(elapsed - CLASSIC_LANDING_MS),
+            ),
+            _ => {
+                let elapsed = elapsed.saturating_sub(CLASSIC_JUMP_START_MS);
+                let frame = (elapsed * CLASSIC_JUMP_FPS / 1000)
+                    .min(u128::from(CLASSIC_JUMP_FRAMES - 1)) as u32;
+                (ClassicClip::Jump, frame)
+            }
+        };
+        Some(ClassicPose {
+            route: visit.route,
+            clip,
+            frame,
+        })
     }
 
     pub fn pose(&self, silhouette: Silhouette, now: Instant) -> Option<Pose> {
@@ -373,16 +414,18 @@ mod tests {
     }
 
     #[test]
-    fn classic_spruce_jump_uses_the_approved_timeline_on_its_route() {
+    fn classic_spruce_jump_uses_the_approved_timeline() {
         let start = Instant::now();
         let mut squirrel = Squirrel::default();
         squirrel.start(start, Mood::Exploring, 1);
         let frame = |ms| {
-            squirrel.classic_jump_frame(
-                Theme::Classic,
-                Silhouette::Spruce,
-                start + Duration::from_millis(ms),
-            )
+            squirrel
+                .classic_pose(
+                    Theme::Classic,
+                    Silhouette::Spruce,
+                    start + Duration::from_millis(ms),
+                )
+                .map(|pose| pose.frame)
         };
         assert_eq!(frame(0), Some(0));
         assert_eq!(frame(241), Some(0));
@@ -391,51 +434,81 @@ mod tests {
         assert_eq!(frame(1699), Some(35));
         assert_eq!(frame(2699), Some(35));
         assert_eq!(frame(2700), None);
-        assert_eq!(
-            squirrel.classic_jump_frame(Theme::Retro, Silhouette::Spruce, start),
-            None
+        assert!(
+            squirrel
+                .classic_pose(Theme::Retro, Silhouette::Spruce, start)
+                .is_none()
         );
-        assert_eq!(
-            squirrel.classic_jump_frame(Theme::Classic, Silhouette::Fir, start),
-            None
+        assert!(
+            squirrel
+                .classic_pose(Theme::Classic, Silhouette::Fir, start)
+                .is_none()
         );
-        assert_eq!(
-            squirrel.classic_jump_frame(Theme::Classic, Silhouette::Pine, start),
-            None
+        assert!(
+            squirrel
+                .classic_pose(Theme::Classic, Silhouette::Pine, start)
+                .is_none()
         );
     }
 
     #[test]
-    fn unlocked_routes_and_feeding_keep_their_existing_paths() {
+    fn classic_routes_advance_and_feeding_keeps_the_hungry_perch() {
         let start = Instant::now();
         let mut squirrel = Squirrel::default();
-        for expected in [None, None, Some(18)] {
-            squirrel.start(start, Mood::Exploring, 3);
-            assert_eq!(
-                squirrel.classic_jump_frame(
+        let at = |squirrel: &Squirrel, ms| {
+            squirrel
+                .classic_pose(
                     Theme::Classic,
                     Silhouette::Spruce,
-                    start + Duration::from_millis(950)
-                ),
-                expected
+                    start + Duration::from_millis(ms),
+                )
+                .unwrap()
+        };
+        for route in [1, 2, 0] {
+            squirrel.start(start, Mood::Exploring, 3);
+            assert_eq!(
+                at(&squirrel, 950),
+                ClassicPose {
+                    route,
+                    clip: ClassicClip::Jump,
+                    frame: 18
+                }
             );
         }
-        squirrel.start(start, Mood::Hungry, 1);
+        squirrel.start(start, Mood::Hungry, 4);
         let hungry = squirrel.pose(Silhouette::Spruce, start).unwrap();
-        assert_eq!(
-            squirrel.classic_jump_frame(Theme::Classic, Silhouette::Spruce, start),
-            None
-        );
+        let waiting = at(&squirrel, 0);
+        assert_eq!(waiting.clip, ClassicClip::Wait);
+        assert_ne!(at(&squirrel, 300).frame, waiting.frame);
         assert!(hungry.phrase.is_some());
-        squirrel.feed(start, 2);
+        squirrel.feed(start, 5);
         let eating = squirrel.pose(Silhouette::Spruce, start).unwrap();
         assert_eq!(
-            squirrel.classic_jump_frame(Theme::Classic, Silhouette::Spruce, start),
-            None
+            at(&squirrel, 0),
+            ClassicPose {
+                route: waiting.route,
+                clip: ClassicClip::FeedStart,
+                frame: 0
+            }
         );
+        assert_eq!(at(&squirrel, 500).frame, 6);
+        assert_eq!(at(&squirrel, 1167).frame, 6);
         assert_eq!(eating.foot, hungry.foot);
         assert_eq!((eating.frame, eating.mood), (3, Mood::Eating));
         assert!(eating.phrase.is_some());
+
+        squirrel.feed(start, 5);
+        let in_flight = at(&squirrel, 1699);
+        let landed = at(&squirrel, 1700);
+        assert_eq!(in_flight.clip, ClassicClip::Jump);
+        assert_eq!(
+            landed,
+            ClassicPose {
+                route: in_flight.route,
+                clip: ClassicClip::FeedLand,
+                frame: 0
+            }
+        );
     }
 
     #[test]

@@ -165,7 +165,7 @@ def seat_paws(frame, rig, cam, project, joint, world_origin):
         bpy.context.view_layer.update()
 
 
-def render_pose(scene, rig, frame):
+def render_pose(scene, rig, frame, extra_controls=()):
     # Rendering builds a separate dependency graph. Write the overrides into a
     # temporary Action so both graphs evaluate the same digits and tail controls.
     toes = [
@@ -186,9 +186,10 @@ def render_pose(scene, rig, frame):
         "tail.002",
         "tail.003",
         "tail.004",
+        *extra_controls,
     ):
         bone = rig.pose.bones[name]
-        channel = "location" if "_ik" in name else "rotation_quaternion"
+        channel = "location" if "_ik" in name or name == "torso" else "rotation_quaternion"
         path = bone.path_from_id(channel)
         for axis, value in enumerate(getattr(bone, channel)):
             curve = posed.fcurves.find(path, index=axis)

@@ -669,12 +669,11 @@ impl App {
         {
             use squirrel::Mood;
             let theme = self.settings.theme;
-            let sprite = if let Some(frame) =
-                self.squirrel
-                    .classic_jump_frame(theme, design.silhouette, now)
+            let sprite = if let Some(classic_pose) =
+                self.squirrel.classic_pose(theme, design.silhouette, now)
             {
                 self.assets
-                    .classic_squirrel_jump(width as u32, height as u32, frame)
+                    .classic_squirrel(width as u32, height as u32, classic_pose)
             } else {
                 self.assets
                     .squirrel(width as u32, height as u32, pose, theme)
@@ -782,8 +781,8 @@ impl App {
                     SQUIRREL_TIMER,
                     if self
                         .squirrel
-                        .classic_jump_frame(self.settings.theme, design.silhouette, Instant::now())
-                        .is_some()
+                        .classic_pose(self.settings.theme, design.silhouette, Instant::now())
+                        .is_some_and(|pose| pose.clip == squirrel::ClassicClip::Jump)
                     {
                         32
                     } else if self.squirrel.active() {

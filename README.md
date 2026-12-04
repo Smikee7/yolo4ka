@@ -35,4 +35,4 @@ cargo build --locked --release --target x86_64-pc-windows-msvc
 
 Чтобы выпустить обновление, поднимите версию в `Cargo.toml`, обновите `Cargo.lock` и версию в `assets/elochka.manifest` (четвёртая часть равна нулю). После коммита отправьте тег той же версии, например `v0.5.1`. GitHub Actions проверит версию, запустит тесты, соберёт `elochka.exe` и опубликует его с контрольной суммой SHA-256 в [Releases](https://github.com/Smikee7/yolo4ka/releases).
 
-Кадры прыжка на классической ели основаны на модели **Red Squirrel** автора **MajorNightmare** (CC BY 4.0). [Модель и лицензия](https://blendswap.com/blend/24348) · [Изменения, критерии качества и воспроизведение](docs/squirrel-jump.md)
+Анимации белочки на классической ели основаны на модели **Red Squirrel** автора **MajorNightmare** (CC BY 4.0). [Модель и лицензия](https://blendswap.com/blend/24348) · [Изменения, критерии качества и воспроизведение](docs/squirrel-jump.md)

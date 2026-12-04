@@ -1,0 +1,38 @@
+{
+  "jump": {
+    "left": 187,
+    "top": 283,
+    "width": 321,
+    "height": 158,
+    "atlas_top": 0,
+    "columns": 6,
+    "frames": 36
+  },
+  "wait": {
+    "left": 388,
+    "top": 334,
+    "width": 116,
+    "height": 86,
+    "atlas_top": 948,
+    "columns": 6,
+    "frames": 12
+  },
+  "feed_start": {
+    "left": 388,
+    "top": 335,
+    "width": 115,
+    "height": 85,
+    "atlas_top": 1120,
+    "columns": 6,
+    "frames": 14
+  },
+  "feed_land": {
+    "left": 187,
+    "top": 372,
+    "width": 158,
+    "height": 69,
+    "atlas_top": 1375,
+    "columns": 6,
+    "frames": 14
+  }
+}
