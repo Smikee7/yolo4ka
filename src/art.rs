@@ -1,3 +1,5 @@
+mod squirrel_jump;
+
 use crate::model::{
     Design, Garland, Lights, Ornament, OrnamentKind, Silhouette, Stand, Strand, Theme, Topper,
 };
@@ -21,8 +23,13 @@ pub struct Assets {
     ornaments: [RgbaImage; OrnamentKind::ALL.len()],
     trees: [OnceCell<RgbaImage>; 2],
     squirrels: [OnceCell<RgbaImage>; 4],
+    squirrel_jump: squirrel_jump::SquirrelJump,
     toppers: [OnceCell<RgbaImage>; Topper::ALL.len() - 1],
     stands: [OnceCell<RgbaImage>; 3],
+}
+
+fn tree_top(height: u32) -> u32 {
+    (height as f32 * 0.064).round() as u32
 }
 
 fn load_png(bytes: &[u8]) -> image::ImageResult<RgbaImage> {
@@ -104,6 +111,7 @@ impl Assets {
             ornaments,
             trees: Default::default(),
             squirrels: Default::default(),
+            squirrel_jump: Default::default(),
             toppers: Default::default(),
             stands: Default::default(),
         })
@@ -131,6 +139,12 @@ impl Assets {
         ornament(&mut sample, &Ornament::new(kind, 0.5, 0.5), true);
         let middle = imageops::crop(&mut sample, 104, 104, 20, 20).to_image();
         imageops::resize(&middle, side, side, imageops::FilterType::Nearest)
+    }
+
+    pub fn classic_squirrel_jump(&self, width: u32, height: u32, frame: u32) -> PositionedSprite {
+        let tree_y = tree_top(height);
+        self.squirrel_jump
+            .sprite(frame, width, height - tree_y, tree_y)
     }
 
     pub fn squirrel(
@@ -213,7 +227,7 @@ impl Assets {
             ),
         };
         let tree_width = (width as f32 * span).round().max(1.0) as u32;
-        let tree_y = (height as f32 * 0.064).round() as u32;
+        let tree_y = tree_top(height);
         let tree_height = ((height - tree_y) as f32 * if original { 1.0 } else { 0.96 })
             .round()
             .max(1.0) as u32;

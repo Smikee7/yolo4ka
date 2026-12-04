@@ -660,16 +660,25 @@ impl App {
         }
         let mut target_visible = false;
         let mut speech = None;
+        let now = Instant::now();
         if self.settings.squirrel != SquirrelMode::Off
             && !self.editing_position
             && !self.locked
             && !self.effect.as_ref().is_some_and(|effect| effect.full)
-            && let Some(pose) = self.squirrel.pose(design.silhouette, Instant::now())
+            && let Some(pose) = self.squirrel.pose(design.silhouette, now)
         {
             use squirrel::Mood;
-            let sprite =
+            let theme = self.settings.theme;
+            let sprite = if let Some(frame) =
+                self.squirrel
+                    .classic_jump_frame(theme, design.silhouette, now)
+            {
                 self.assets
-                    .squirrel(width as u32, height as u32, pose, self.settings.theme);
+                    .classic_squirrel_jump(width as u32, height as u32, frame)
+            } else {
+                self.assets
+                    .squirrel(width as u32, height as u32, pose, theme)
+            };
             if pose.mood == Mood::Hungry && pose.opacity >= 0.27 {
                 if self.squirrel_target.is_none() {
                     self.squirrel_target = SquirrelTarget::new(self.instance, self.window);
@@ -771,7 +780,17 @@ impl App {
                 SetTimer(
                     self.window,
                     SQUIRREL_TIMER,
-                    if self.squirrel.active() { 56 } else { 180 },
+                    if self
+                        .squirrel
+                        .classic_jump_frame(self.settings.theme, design.silhouette, Instant::now())
+                        .is_some()
+                    {
+                        32
+                    } else if self.squirrel.active() {
+                        56
+                    } else {
+                        180
+                    },
                     None,
                 );
             }
