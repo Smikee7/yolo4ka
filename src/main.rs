@@ -2,7 +2,9 @@
 
 mod art;
 mod editor;
+mod long_visits;
 mod model;
+mod packed_squirrel;
 mod platform;
 mod snow;
 mod squirrel;
@@ -12,18 +14,24 @@ use art::Assets;
 use chrono::{DateTime, Datelike, Duration as CalendarDuration, Local};
 use image::{RgbaImage, imageops};
 use model::{
-    MAX_HEIGHT, MIN_HEIGHT, Placement, ReminderScreen, Scheduled, Settings, SquirrelMode,
+    MAX_HEIGHT, MIN_HEIGHT, Placement, Reminder, ReminderScreen, Scheduled, Settings, SquirrelMode,
     TREE_RATIO, Theme, countdown, wide,
 };
-use platform::{Monitor, Surface, monitor_for, point_from, scale, text};
+use platform::{
+    Monitor, PackProgressDialog, Surface, monitor_for, point_from, scale, set_window_long_ptr, text,
+};
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     error::Error,
     io,
     mem::size_of,
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
-    sync::mpsc::{Receiver, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{Receiver, TryRecvError},
+    },
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -33,16 +41,18 @@ use windows_sys::Win32::{
         Diagnostics::Debug::MessageBeep, LibraryLoader::GetModuleHandleW, RemoteDesktop::*,
         Threading::CreateMutexW,
     },
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
 const TRAY: u32 = WM_APP + 1;
+const RESTORE_TREE_ORDER: u32 = WM_APP + 2;
 const TRAY_KEY_SELECT: u32 = NIN_SELECT | NINF_KEY;
 const CLOCK_TIMER: usize = 1;
 const GLOW_TIMER: usize = 2;
 const EFFECT_TIMER: usize = 3;
 const SQUIRREL_TIMER: usize = 4;
 const UPDATE_TIMER: usize = 5;
+const SQUIRREL_PACK_TIMER: usize = 6;
 const MENU_SETTINGS: u32 = 1;
 const MENU_POSITION: u32 = 2;
 const MENU_VISIBILITY: u32 = 3;
@@ -55,12 +65,46 @@ const MENU_UPDATES: u32 = 9;
 const MENU_AUTO_UPDATE: u32 = 10;
 const MENU_RELEASE_PAGE: u32 = 11;
 const MENU_CHECK_UPDATE: u32 = 12;
+const MENU_ABOUT: u32 = 13;
+const MENU_SHOW_LONG_VISIT: u32 = 15;
+const MENU_INSTALL_SQUIRREL_FROM_FILE: u32 = 16;
+const ABOUT_TEXT: &str = concat!(
+    "Ёлочка v",
+    env!("CARGO_PKG_VERSION"),
+    "\n\nНовогодняя ёлка на рабочем столе Windows.\n",
+    "Готовые наборы, редактор игрушек и гирлянд, снег, отсчёт до Нового года, ",
+    "напоминания и анимации белочки."
+);
 const CLASS_TREE: &str = "Elochka.Desktop";
 const CLASS_EFFECT: &str = "Elochka.Effect";
 const CLASS_SQUIRREL: &str = "Elochka.Squirrel";
 const CLASS_SQUIRREL_BUBBLE: &str = "Elochka.SquirrelBubble";
 const LAYERED: u32 = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
 const EFFECT_LENGTH: f32 = 2.10;
+const TAG_LENGTH: f32 = 4.50;
+
+fn tray_text<const N: usize>(text: &str) -> [u16; N] {
+    let mut buffer = [0; N];
+    let mut written = 0;
+    for character in text.chars() {
+        let end = written + character.len_utf16();
+        if end >= N || character == '\0' {
+            break;
+        }
+        character.encode_utf16(&mut buffer[written..end]);
+        written = end;
+    }
+    buffer
+}
+
+#[cfg(test)]
+#[test]
+fn tray_text_keeps_whole_utf16_characters_and_a_terminator() {
+    assert_eq!(tray_text::<4>(""), [0; 4]);
+    assert_eq!(tray_text::<3>("Ё🎄"), [0x0401, 0, 0]);
+    assert_eq!(tray_text::<4>("Ё🎄a"), [0x0401, 0xd83c, 0xdf84, 0]);
+    assert_eq!(tray_text::<4>("Ё\0a"), [0x0401, 0, 0, 0]);
+}
 
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
 
@@ -80,9 +124,11 @@ impl Drop for InstanceLock {
 
 struct TreeFrame {
     base: RgbaImage,
+    ornament_mask: Option<image::GrayImage>,
     frame: RgbaImage,
     lit: Option<RgbaImage>,
     light_stamp: Option<(u128, u32, bool)>,
+    reward_phase: Option<usize>,
     surface: Surface,
     label: Option<String>,
     december: u32,
@@ -137,7 +183,8 @@ struct SquirrelTarget {
     surface: Option<Surface>,
     mask: RgbaImage,
     position: POINT,
-    pressed: bool,
+    pressed: Option<POINT>,
+    opacity: u8,
 }
 
 impl SquirrelTarget {
@@ -163,11 +210,12 @@ impl SquirrelTarget {
             surface: None,
             mask: RgbaImage::new(0, 0),
             position: POINT::default(),
-            pressed: false,
+            pressed: None,
+            opacity: 255,
         })
     }
 
-    fn show(&mut self, sprite: &art::PositionedSprite, origin: POINT) -> bool {
+    fn show(&mut self, sprite: &art::PositionedSprite, origin: POINT, opacity: u8) -> bool {
         let position = POINT {
             x: origin.x + sprite.x,
             y: origin.y + sprite.y,
@@ -177,6 +225,7 @@ impl SquirrelTarget {
         if visible
             && self.position.x == position.x
             && self.position.y == position.y
+            && self.opacity == opacity
             && self.mask == *image
         {
             return true;
@@ -189,9 +238,10 @@ impl SquirrelTarget {
             return false;
         };
         surface.load(image);
-        surface.overlay(self.window, position.x, position.y, 255);
+        surface.overlay(self.window, position.x, position.y, opacity);
         self.mask.clone_from(image);
         self.position = position;
+        self.opacity = opacity;
         if !visible {
             unsafe {
                 ShowWindow(self.window, SW_SHOWNOACTIVATE);
@@ -201,9 +251,7 @@ impl SquirrelTarget {
     }
 
     fn hit(&self, point: POINT) -> bool {
-        self.mask
-            .get_pixel_checked(point.x as u32, point.y as u32)
-            .is_some_and(|pixel| pixel[3] != 0)
+        sprite_pixel_opaque(&self.mask, point.x, point.y)
     }
 
     fn hovered(&self, cursor: POINT) -> bool {
@@ -215,7 +263,7 @@ impl SquirrelTarget {
     }
 
     fn hide(&mut self) {
-        self.pressed = false;
+        self.pressed = None;
         unsafe {
             if GetCapture() == self.window {
                 ReleaseCapture();
@@ -311,15 +359,31 @@ pub(crate) struct App {
     drag: Option<Drag>,
     clock_started: Instant,
     next: Option<Scheduled>,
-    snooze: Option<Scheduled>,
-    fired: [Option<chrono::NaiveDate>; 3],
+    snooze: Option<(DateTime<Local>, Reminder)>,
+    fired: BTreeSet<chrono::NaiveDateTime>,
     locked: bool,
     quiet_until: Option<Instant>,
     hidden_until: Option<Instant>,
-    last: Option<(usize, Instant)>,
+    last: Option<(Reminder, Instant)>,
     effect: Option<Effect>,
     pub(crate) editor: Option<editor::Editor>,
     update_work: Option<Receiver<updates::Work>>,
+    squirrel_pack: Option<long_visits::Pack>,
+    squirrel_pack_path: PathBuf,
+    squirrel_pack_work: Option<PackWork>,
+}
+
+struct PackWork {
+    result: Receiver<io::Result<()>>,
+    transfer: Arc<long_visits::Transfer>,
+    dialog: Option<PackProgressDialog>,
+    last_percent: usize,
+}
+
+pub(crate) enum SquirrelPackStatus {
+    Available,
+    Transferring(usize),
+    Installed { compatible: bool, playable: bool },
 }
 
 impl App {
@@ -327,14 +391,12 @@ impl App {
         if matches!(startup, updates::Startup::Normal) && updates::launching_update() {
             return Ok(());
         }
-        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let lock = unsafe { CreateMutexW(null(), 0, wide("Local\\Elochka.Desktop").as_ptr()) };
         if lock.is_null() {
             return Err(io::Error::last_os_error().into());
         }
         let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         let _lock = InstanceLock(lock);
-        let instance = unsafe { GetModuleHandleW(null()) };
         if already_running {
             let prior = unsafe { FindWindowW(wide(CLASS_TREE).as_ptr(), null()) };
             if !prior.is_null() {
@@ -343,67 +405,9 @@ impl App {
             return Ok(());
         }
         let settings_path = model::config_path()?;
-        let first_launch = !settings_path.exists();
-        let (settings, settings_error) = Settings::load(&settings_path);
-        let assets = Assets::load()?;
-        let monitor = monitor_for(&settings.monitor);
-        let mut icon_surface = Surface::new(32, 32)?;
-        icon_surface.load(&assets.compose(32, 32, Theme::Classic, settings.design()));
-        let icon = icon_surface.icon();
-        let icon = if icon.is_null() {
-            unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }
-        } else {
-            icon
-        };
-        register(instance, CLASS_TREE, Some(tree_proc), icon, null_mut())?;
-        register(instance, CLASS_EFFECT, Some(DefWindowProcW), icon, unsafe {
-            GetStockObject(BLACK_BRUSH)
-        })?;
-        register(
-            instance,
-            CLASS_SQUIRREL,
-            Some(squirrel_proc),
-            icon,
-            null_mut(),
-        )?;
-        register(
-            instance,
-            CLASS_SQUIRREL_BUBBLE,
-            Some(DefWindowProcW),
-            icon,
-            null_mut(),
-        )?;
-        editor::register_window(instance, icon)?;
-        let window = create_popup(instance, CLASS_TREE, null_mut(), 0, 0, 1, 1)?;
-        let mut app = Self {
-            instance,
-            window,
-            icon,
-            taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
-            settings,
-            settings_error,
-            settings_path,
-            assets,
-            tree: None,
-            snowfall: snow::Snowfall::default(),
-            squirrel: squirrel::Squirrel::new(Local::now().num_days_from_ce() as usize),
-            squirrel_target: None,
-            squirrel_bubble: None,
-            monitor,
-            editing_position: false,
-            drag: None,
-            clock_started: Instant::now(),
-            next: None,
-            snooze: None,
-            fired: [None; 3],
-            locked: false,
-            quiet_until: None,
-            hidden_until: None,
-            last: None,
-            effect: None,
-            editor: None,
-            update_work: None,
-        };
+        let settings_source = model::config_source(&settings_path);
+        let first_launch = matches!(settings_source.try_exists(), Ok(false));
+        let mut app = Self::create(settings_path, &settings_source)?;
         app.restore_clock();
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         with_app(|app| {
@@ -440,6 +444,82 @@ impl App {
         }
     }
 
+    fn create(settings_path: PathBuf, settings_source: &Path) -> Result<Self, Box<dyn Error>> {
+        let instance = unsafe { GetModuleHandleW(null()) };
+        let (settings, settings_error) = Settings::load(settings_source);
+        let assets = Assets::load()?;
+        let monitor = monitor_for(&settings.monitor);
+        let mut icon_surface = Surface::new(32, 32)?;
+        icon_surface.load(
+            &assets
+                .compose(32, 32, Theme::Classic, settings.design())
+                .image,
+        );
+        let icon = icon_surface.icon();
+        let icon = if icon.is_null() {
+            unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }
+        } else {
+            icon
+        };
+        register(instance, CLASS_TREE, Some(tree_proc), icon, null_mut())?;
+        register(instance, CLASS_EFFECT, Some(DefWindowProcW), icon, unsafe {
+            GetStockObject(BLACK_BRUSH)
+        })?;
+        register(
+            instance,
+            CLASS_SQUIRREL,
+            Some(squirrel_proc),
+            icon,
+            null_mut(),
+        )?;
+        register(
+            instance,
+            CLASS_SQUIRREL_BUBBLE,
+            Some(DefWindowProcW),
+            icon,
+            null_mut(),
+        )?;
+        editor::register_window(instance, icon)?;
+        let window = create_popup(instance, CLASS_TREE, null_mut(), 0, 0, 1, 1)?;
+        let squirrel_pack_path = settings_path.with_file_name(long_visits::ASSET);
+        long_visits::remove_staging(&squirrel_pack_path);
+        let squirrel_pack = long_visits::Pack::open(&squirrel_pack_path)
+            .ok()
+            .filter(long_visits::Pack::is_full);
+        Ok(Self {
+            instance,
+            window,
+            icon,
+            taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
+            settings,
+            settings_error,
+            settings_path,
+            assets,
+            tree: None,
+            snowfall: snow::Snowfall::default(),
+            squirrel: squirrel::Squirrel::new(Local::now().num_days_from_ce() as usize),
+            squirrel_target: None,
+            squirrel_bubble: None,
+            monitor,
+            editing_position: false,
+            drag: None,
+            clock_started: Instant::now(),
+            next: None,
+            snooze: None,
+            fired: BTreeSet::new(),
+            locked: false,
+            quiet_until: None,
+            hidden_until: None,
+            last: None,
+            effect: None,
+            editor: None,
+            update_work: None,
+            squirrel_pack,
+            squirrel_pack_path,
+            squirrel_pack_work: None,
+        })
+    }
+
     pub(crate) fn save(&mut self) -> bool {
         match self.settings.save(&self.settings_path) {
             Ok(()) => {
@@ -461,62 +541,68 @@ impl App {
         self.update_tray();
     }
 
-    pub(crate) fn decorate(&self, image: &mut RgbaImage, now: DateTime<Local>) {
-        if self.settings.squirrel != SquirrelMode::Off && self.settings.squirrel_days.len() >= 14 {
-            art::squirrel_nest(image, self.settings.design().silhouette);
-        }
+    pub(crate) fn decorate(&self, tree: &mut art::TreeArt, now: DateTime<Local>) {
         if !self.settings.plaque {
             return;
         }
         let retro = self.settings.theme == Theme::Retro;
-        let (x, y, width, height) = art::plaque(image, retro);
-        let edge = height / 5 + (height / 8).max(1) + 2;
-        let inset = (height / 14).max(2);
-        let title_h = height * 38 / 100;
-        let gap = (height / 21).max(1);
-        let bounds = |top, bottom| RECT {
-            left: x + edge,
-            right: x + width - edge,
-            top,
-            bottom,
+        let (x, y, width, height) = {
+            let image = &mut tree.image;
+            let (x, y, width, height) = art::plaque(image, retro);
+            let edge = height / 5 + (height / 8).max(1) + 2;
+            let inset = (height / 14).max(2);
+            let title_h = height * 38 / 100;
+            let gap = (height / 21).max(1);
+            let bounds = |top, bottom| RECT {
+                left: x + edge,
+                right: x + width - edge,
+                top,
+                bottom,
+            };
+            let draw = |image: &mut RgbaImage, value: &str, area, face, maximum, color, bold| {
+                let size = platform::fit_font_size(value, area, face, maximum, bold);
+                text(image, value, area, face, size, color, bold);
+            };
+            let value = countdown(now, self.settings.detailed);
+            let face = if retro { "Consolas" } else { "Cambria" };
+            if value.starts_with('С') {
+                draw(
+                    image,
+                    &value,
+                    bounds(y + inset, y + height - inset),
+                    face,
+                    (height * 40 / 100).max(9),
+                    [255, 238, 196, 255],
+                    true,
+                );
+            } else {
+                let row_end = y + inset + title_h;
+                draw(
+                    image,
+                    "До Нового года",
+                    bounds(y + inset, row_end),
+                    "Segoe UI",
+                    (height * 30 / 100).max(9),
+                    [255, 229, 183, 255],
+                    true,
+                );
+                draw(
+                    image,
+                    &value,
+                    bounds(row_end + gap, y + height - inset),
+                    face,
+                    (height * 47 / 100).max(10),
+                    [255, 240, 200, 255],
+                    true,
+                );
+            }
+            (x, y, width, height)
         };
-        let draw = |image: &mut RgbaImage, value: &str, area, face, maximum, color, bold| {
-            let size = platform::fit_font_size(value, area, face, maximum, bold);
-            text(image, value, area, face, size, color, bold);
-        };
-        let value = countdown(now, self.settings.detailed);
-        let face = if retro { "Consolas" } else { "Cambria" };
-        if value.starts_with('С') {
-            draw(
-                image,
-                &value,
-                bounds(y + inset, y + height - inset),
-                face,
-                (height * 40 / 100).max(9),
-                [255, 238, 196, 255],
-                true,
-            );
-        } else {
-            let row_end = y + inset + title_h;
-            draw(
-                image,
-                "До Нового года",
-                bounds(y + inset, row_end),
-                "Segoe UI",
-                (height * 30 / 100).max(9),
-                [255, 229, 183, 255],
-                true,
-            );
-            draw(
-                image,
-                &value,
-                bounds(row_end + gap, y + height - inset),
-                face,
-                (height * 47 / 100).max(10),
-                [255, 240, 200, 255],
-                true,
-            );
-        }
+        let _ = (x, y, width, height);
+        let mask = tree
+            .ornament_mask
+            .get_or_insert_with(|| image::GrayImage::new(tree.image.width(), tree.image.height()));
+        art::mask_plaque(mask, retro);
     }
 
     fn tree_size(&self) -> (i32, i32) {
@@ -541,6 +627,31 @@ impl App {
             .origin(self.monitor.work, self.inset(), size)
     }
 
+    fn restore_tree_order(&self) {
+        unsafe {
+            if IsWindowVisible(self.window) != 0 {
+                SetWindowPos(
+                    self.window,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+        }
+    }
+
+    fn restore_tree_order_if_needed(&self) {
+        if !self.locked
+            && !self.effect.as_ref().is_some_and(|effect| effect.full)
+            && !tree_is_topmost(self.window)
+        {
+            self.restore_tree_order();
+        }
+    }
+
     fn refresh_tree(&mut self, rebuild: bool) {
         if self.settings.hidden || self.hidden_until.is_some() {
             unsafe { ShowWindow(self.window, SW_HIDE) };
@@ -559,21 +670,43 @@ impl App {
         let (width, height) = self.tree_size();
         let position = self.tree_position((width, height));
         let now = Local::now();
-        if rebuild || self.tree.is_none() {
-            let mut base = self.assets.compose(
+        let motion = (!self.editing_position && !self.locked)
+            .then(|| self.reward_phase())
+            .flatten();
+        let needs_base = rebuild || self.tree.is_none();
+        let motion_changed = self.squirrel.packed_pose().is_none()
+            && self
+                .tree
+                .as_ref()
+                .is_some_and(|tree| tree.reward_phase != motion);
+        if needs_base || motion_changed {
+            let mut decorated = self.assets.compose_animated(
                 width as u32,
                 height as u32,
                 self.settings.theme,
                 self.settings.design(),
+                motion,
             );
-            self.decorate(&mut base, now);
-            if let Ok(surface) = Surface::new(width, height) {
+            self.decorate(&mut decorated, now);
+            let art::TreeArt {
+                image: base,
+                ornament_mask,
+                ..
+            } = decorated;
+            if !needs_base && let Some(tree) = self.tree.as_mut() {
+                tree.base = base;
+                tree.ornament_mask = ornament_mask;
+                tree.reward_phase = motion;
+                tree.light_stamp = None;
+            } else if let Ok(surface) = Surface::new(width, height) {
                 self.tree = Some(TreeFrame {
                     frame: base.clone(),
                     surface,
                     base,
+                    ornament_mask,
                     lit: None,
                     light_stamp: None,
+                    reward_phase: motion,
                     label: self
                         .settings
                         .plaque
@@ -582,6 +715,31 @@ impl App {
                 });
             }
         }
+        let show_squirrel = self.settings.squirrel != SquirrelMode::Off
+            && !self.editing_position
+            && !self.locked
+            && !self.effect.as_ref().is_some_and(|effect| effect.full);
+        let design = self.settings.design();
+        let packed = show_squirrel.then(|| self.squirrel.packed_pose()).flatten();
+        let visit_art = if show_squirrel
+            && squirrel::supports_pack(design.silhouette, self.settings.theme)
+            && let Some(visit) = packed.as_ref().map(|pose| pose.frame)
+            && let Some(pack) = self.squirrel_pack.as_mut()
+        {
+            let patch = pack.decode(visit);
+            let mut visit = self.assets.compose_visit(
+                width as u32,
+                height as u32,
+                design,
+                patch,
+                visit.fade,
+                motion,
+            );
+            self.decorate(&mut visit, now);
+            Some(visit)
+        } else {
+            None
+        };
         let Some(scene) = &mut self.tree else {
             return;
         };
@@ -594,14 +752,26 @@ impl App {
             scene.lit = None;
             scene.light_stamp = None;
         }
-        let design = self.settings.design();
         scene.december = model::december_day(now);
         let elapsed = self.clock_started.elapsed();
         let highlight = self
             .effect
             .as_ref()
             .is_some_and(|effect| effect.highlight_tree);
-        if design.snow
+        let mut packed_mask = None;
+        if let Some(visit) = visit_art {
+            scene.frame = visit.image;
+            packed_mask = visit.actor_mask;
+            art::glow(
+                &mut scene.frame,
+                visit.ornament_mask.as_ref(),
+                design,
+                self.settings.theme,
+                Some(elapsed.as_secs_f32()),
+                scene.december,
+                highlight,
+            );
+        } else if design.snow
             && !self.editing_position
             && scene.base.dimensions() == scene.frame.dimensions()
             && (design.brightness > 0 || design.december_lights && scene.december > 0)
@@ -618,6 +788,7 @@ impl App {
                 lit.as_mut().copy_from_slice(scene.base.as_raw());
                 art::glow(
                     lit,
+                    scene.ornament_mask.as_ref(),
                     design,
                     self.settings.theme,
                     Some(elapsed.as_secs_f32()),
@@ -640,6 +811,7 @@ impl App {
             }
             art::glow(
                 &mut scene.frame,
+                scene.ornament_mask.as_ref(),
                 design,
                 self.settings.theme,
                 Some(elapsed.as_secs_f32()),
@@ -660,12 +832,40 @@ impl App {
         }
         let mut target_visible = false;
         let mut speech = None;
-        if self.settings.squirrel != SquirrelMode::Off
-            && !self.editing_position
-            && !self.locked
-            && !self.effect.as_ref().is_some_and(|effect| effect.full)
-            && let Some(pose) = self.squirrel.pose(design.silhouette, Instant::now())
+        if let Some(pose) = packed
+            && (pose.clickable || pose.phrase.is_some())
+            && let Some(sprite) = packed_mask.as_ref().and_then(actor_target)
         {
+            if pose.clickable {
+                if self.squirrel_target.is_none() {
+                    self.squirrel_target = SquirrelTarget::new(self.instance, self.window);
+                }
+                // The video patch already contains the actor and foreground needles.
+                // Reuse the layered window only for mouse input.
+                target_visible = self
+                    .squirrel_target
+                    .as_mut()
+                    .is_some_and(|target| target.show(&sprite, position, 1));
+            }
+            if let Some(phrase) = pose.phrase {
+                let pet = RECT {
+                    left: position.x + sprite.x,
+                    top: position.y + sprite.y,
+                    right: position.x + sprite.x + sprite.image.width() as i32,
+                    bottom: position.y + sprite.y + sprite.image.height() as i32,
+                };
+                let layout = squirrel::BubbleLayout::new(
+                    self.monitor.work,
+                    pet,
+                    self.monitor.dpi,
+                    height,
+                    phrase,
+                    pose.clickable,
+                );
+                speech = Some((layout, phrase, pose.clickable));
+            }
+        }
+        if show_squirrel && let Some(pose) = self.squirrel.pose(design.silhouette, Instant::now()) {
             use squirrel::Mood;
             let sprite =
                 self.assets
@@ -677,11 +877,10 @@ impl App {
                 target_visible = self
                     .squirrel_target
                     .as_mut()
-                    .is_some_and(|target| target.show(&sprite, position));
+                    .is_some_and(|target| target.show(&sprite, position, 255));
             }
             if let Some(phrase) = pose.phrase
-                && (target_visible
-                    || pose.mood == Mood::Eating && pose.frame == 3 && pose.opacity >= 0.27)
+                && (target_visible || pose.shows_eating_phrase())
             {
                 let (x, y) = (position.x + sprite.x, position.y + sprite.y);
                 let pet = RECT {
@@ -728,6 +927,7 @@ impl App {
         unsafe {
             if IsWindowVisible(self.window) == 0 {
                 ShowWindow(self.window, SW_SHOWNOACTIVATE);
+                self.restore_tree_order();
             }
         }
         if let Some((layout, phrase, hungry)) = speech {
@@ -742,12 +942,20 @@ impl App {
         }
     }
 
+    pub(crate) fn reward_phase(&self) -> Option<usize> {
+        self.settings
+            .design()
+            .rewards_move()
+            .then(|| art::reward_phase(self.clock_started.elapsed().as_secs_f32()))
+    }
+
     fn sync_glow_timer(&self) {
         let design = self.settings.design();
         unsafe {
             let lights_move = design.lights_move();
+            let rewards_move = !self.locked && design.rewards_move();
             let hidden = self.settings.hidden || self.hidden_until.is_some();
-            if hidden || self.editing_position || !(lights_move || design.snow) {
+            if hidden || self.editing_position || !(lights_move || design.snow || rewards_move) {
                 KillTimer(self.window, GLOW_TIMER);
             } else {
                 SetTimer(
@@ -755,6 +963,8 @@ impl App {
                     GLOW_TIMER,
                     if design.snow {
                         snow::frame_interval(self.tree_size().1)
+                    } else if rewards_move {
+                        art::REWARD_FRAME_MS
                     } else {
                         128
                     },
@@ -771,11 +981,20 @@ impl App {
                 SetTimer(
                     self.window,
                     SQUIRREL_TIMER,
-                    if self.squirrel.active() { 56 } else { 180 },
+                    if self.squirrel.has_packed_visit() {
+                        packed_squirrel::Visit::timer_ms()
+                    } else {
+                        if self.squirrel.active() {
+                            squirrel::LEGACY_TICK_MS
+                        } else {
+                            squirrel::IDLE_TICK_MS
+                        }
+                    },
                     None,
                 );
             }
         }
+        self.sync_squirrel_pack_controls();
     }
 
     fn squirrel_tick(&mut self) {
@@ -804,13 +1023,19 @@ impl App {
                 .is_some_and(|target| target.hovered(point));
         let was_active = self.squirrel.active();
         let today = Local::now().format("%Y-%m-%d").to_string();
-        let changed = self.squirrel.poll(
+        let classic =
+            squirrel::supports_pack(self.settings.design().silhouette, self.settings.theme);
+        let changed = self.squirrel.poll_with_pack(
             self.settings.squirrel,
             over_tree,
             over_pet,
             Instant::now(),
-            self.settings.squirrel_days.len(),
             self.settings.squirrel_days.contains(&today),
+            classic
+                && self
+                    .squirrel_pack
+                    .as_ref()
+                    .is_some_and(long_visits::Pack::is_full),
         );
         if self.squirrel.active() || changed {
             self.refresh_tree(false);
@@ -825,16 +1050,29 @@ impl App {
             return;
         }
         let today = Local::now().format("%Y-%m-%d").to_string();
-        if self.settings.squirrel_days.insert(today) {
+        let reward = if self.settings.squirrel_days.insert(today) {
             self.save();
-        }
+            squirrel::Reward::earned_on(self.settings.squirrel_days.len())
+        } else {
+            None
+        };
         if !self.settings.hidden
             && self.hidden_until.is_none()
             && !self.locked
             && !self.editing_position
         {
-            self.squirrel
-                .feed(Instant::now(), self.settings.squirrel_days.len());
+            let classic =
+                squirrel::supports_pack(self.settings.design().silhouette, self.settings.theme);
+            if classic
+                && self
+                    .squirrel_pack
+                    .as_ref()
+                    .is_some_and(long_visits::Pack::is_full)
+            {
+                self.squirrel.feed_packed(Instant::now(), reward);
+            } else {
+                self.squirrel.feed_with(Instant::now(), reward);
+            }
             self.refresh_tree(true);
             self.sync_glow_timer();
         }
@@ -847,6 +1085,39 @@ impl App {
         if self.settings.squirrel != mode {
             self.settings.squirrel = mode;
             self.squirrel.reset();
+        }
+    }
+
+    fn can_preview_squirrel(&self) -> bool {
+        self.settings.squirrel != SquirrelMode::Off
+            && squirrel::supports_pack(self.settings.design().silhouette, self.settings.theme)
+            && !self.settings.hidden
+            && self.hidden_until.is_none()
+            && !self.locked
+            && !self.editing_position
+            && !self.squirrel.active()
+            && !self.effect.as_ref().is_some_and(|effect| effect.full)
+    }
+
+    pub(crate) fn squirrel_pack_status(&self) -> SquirrelPackStatus {
+        if let Some(work) = &self.squirrel_pack_work {
+            SquirrelPackStatus::Transferring(work.last_percent)
+        } else if self.squirrel_pack.is_some() {
+            SquirrelPackStatus::Installed {
+                compatible: squirrel::supports_pack(
+                    self.settings.design().silhouette,
+                    self.settings.theme,
+                ),
+                playable: self.can_preview_squirrel(),
+            }
+        } else {
+            SquirrelPackStatus::Available
+        }
+    }
+
+    fn sync_squirrel_pack_controls(&self) {
+        if let Some(editor) = &self.editor {
+            editor.sync_squirrel_pack(self);
         }
     }
 
@@ -864,7 +1135,7 @@ impl App {
             } else {
                 LAYERED | WS_EX_TRANSPARENT
             };
-            SetWindowLongPtrW(self.window, GWL_EXSTYLE, style as isize);
+            set_window_long_ptr(self.window, GWL_EXSTYLE, style as isize);
             SetWindowPos(
                 self.window,
                 HWND_TOPMOST,
@@ -1077,15 +1348,27 @@ impl App {
             editor.update_monitors(&self.monitor.name, &self.settings.reminder_screen);
         }
         self.refresh_tree(true);
+        self.restore_tree_order();
         self.sync_glow_timer();
     }
 
     fn restore_clock(&mut self) {
         let now = Local::now();
         self.next = model::next_reminder(&self.settings, now);
-        self.snooze = self
-            .snooze
-            .filter(|event| event.at > now && self.settings.reminders_enabled);
+        if !self.settings.reminders_enabled
+            || self.snooze.as_ref().is_some_and(|(at, reminder)| {
+                *at <= now || !self.settings.reminders.contains(reminder)
+            })
+        {
+            self.snooze = None;
+        }
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|(reminder, _)| !self.settings.reminders.contains(reminder))
+        {
+            self.last = None;
+        }
         self.arm_clock(now);
     }
 
@@ -1095,8 +1378,13 @@ impl App {
             let remaining = deadline.saturating_duration_since(Instant::now());
             wait = wait.min((remaining.as_millis() + 1).min(60_000) as u32);
         }
-        for event in [self.next, self.snooze].into_iter().flatten() {
-            let ms = (event.at - now).num_milliseconds().clamp(10, 60_000) as u32;
+        for at in self
+            .next
+            .map(|event| event.at)
+            .into_iter()
+            .chain(self.snooze.as_ref().map(|(at, _)| *at))
+        {
+            let ms = (at - now).num_milliseconds().clamp(10, 60_000) as u32;
             wait = wait.min(ms);
         }
         unsafe {
@@ -1109,20 +1397,22 @@ impl App {
         self.check_updates_if_due(now.timestamp());
         let due = |event: Option<Scheduled>| event.filter(|event| event.at <= now);
         if let Some(event) = due(self.next) {
-            let slot = &mut self.fired[event.index];
-            if *slot != Some(event.at.date_naive()) {
-                *slot = Some(event.at.date_naive());
-                if !self.locked && (now - event.at).num_seconds() <= 15 {
-                    self.remind(event.index);
-                }
+            self.fired.retain(|at| at.date() == now.date_naive());
+            if self.fired.insert(event.at.naive_local())
+                && !self.locked
+                && (now - event.at).num_seconds() <= 15
+                && let Some(reminder) = self.settings.reminders.get(event.index).cloned()
+            {
+                self.remind(reminder);
             }
             self.next = model::next_reminder(&self.settings, now);
         }
-        if let Some(event) = due(self.snooze) {
-            self.snooze = None;
-            if !self.locked && (now - event.at).num_seconds() <= 15 {
-                self.remind(event.index);
-            }
+        if self.snooze.as_ref().is_some_and(|(at, _)| *at <= now)
+            && let Some((at, reminder)) = self.snooze.take()
+            && !self.locked
+            && (now - at).num_seconds() <= 15
+        {
+            self.remind(reminder);
         }
         if self
             .hidden_until
@@ -1179,6 +1469,9 @@ impl App {
     fn update_tray(&self) {
         let now = Local::now();
         let mut tooltip = format!("Ёлочка · {}", countdown(now, self.settings.detailed));
+        if let Some(work) = &self.squirrel_pack_work {
+            tooltip.push_str(&format!("\n{} · {}%", long_visits::NAME, work.last_percent));
+        }
         if let Some(release) = self.settings.updates.available() {
             tooltip.push_str(&format!("\nОбновление до v{}", release.version));
         }
@@ -1189,38 +1482,35 @@ impl App {
                 .div_ceil(60);
             tooltip.push_str(&format!("\nСкрыта ещё {left} мин"));
         }
-        if let Some((index, _)) = self
+        if let Some((reminder, _)) = self
             .last
+            .as_ref()
             .filter(|(_, time)| time.elapsed() < Duration::from_secs(300))
         {
-            tooltip.push_str(&format!(
-                "\nСегодня: {}",
-                self.settings.reminders[index].label
-            ));
+            tooltip.push_str(&format!("\nСегодня: {}", reminder.label));
         }
-        if let Some(event) = self
+        if let Some((at, reminder)) = self
             .next
+            .and_then(|event| {
+                self.settings
+                    .reminders
+                    .get(event.index)
+                    .map(|reminder| (event.at, reminder))
+            })
             .into_iter()
-            .chain(self.snooze)
-            .min_by_key(|event| event.at)
+            .chain(self.snooze.as_ref().map(|(at, reminder)| (*at, reminder)))
+            .min_by_key(|(at, _)| *at)
         {
-            let reminder = &self.settings.reminders[event.index];
-            if event.at.date_naive() == now.date_naive() {
-                let minutes = ((event.at - now).num_seconds() + 59).max(0) / 60;
+            if at.date_naive() == now.date_naive() {
+                let minutes = ((at - now).num_seconds() + 59).max(0) / 60;
                 tooltip.push_str(&format!("\n{} через {minutes} мин", reminder.label));
             } else {
-                tooltip.push_str(&format!(
-                    "\n{} в {}",
-                    reminder.label,
-                    event.at.format("%H:%M")
-                ));
+                tooltip.push_str(&format!("\n{} в {}", reminder.label, at.format("%H:%M")));
             }
         }
         let mut data = self.tray_data();
         data.uFlags = NIF_TIP | NIF_SHOWTIP;
-        for (target, source) in data.szTip[..127].iter_mut().zip(tooltip.encode_utf16()) {
-            *target = source;
-        }
+        data.szTip = tray_text(&tooltip);
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
@@ -1231,15 +1521,8 @@ impl App {
         if automatic {
             data.dwInfoFlags |= NIIF_RESPECT_QUIET_TIME;
         }
-        for (target, source) in data.szInfoTitle[..63]
-            .iter_mut()
-            .zip("Ёлочка".encode_utf16())
-        {
-            *target = source;
-        }
-        for (target, source) in data.szInfo[..255].iter_mut().zip(message.encode_utf16()) {
-            *target = source;
-        }
+        data.szInfoTitle = tray_text("Ёлочка");
+        data.szInfo = tray_text(message);
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
@@ -1262,6 +1545,132 @@ impl App {
                 false
             }
         }
+    }
+
+    pub(crate) fn download_or_preview_squirrel(&mut self) {
+        if self.squirrel_pack.is_some() {
+            if self.can_preview_squirrel() {
+                self.squirrel.preview_long_visit(Instant::now());
+                self.refresh_tree(false);
+                self.sync_glow_timer();
+            }
+        } else {
+            self.install_squirrel(None);
+        }
+    }
+
+    pub(crate) fn choose_squirrel_pack(&mut self, owner: HWND) {
+        if self.squirrel_pack_work.is_some() {
+            return;
+        }
+        let picked = platform::pick_pack_file(owner);
+        if !owner.is_null() {
+            unsafe {
+                RedrawWindow(
+                    owner,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                );
+            }
+        }
+        match picked {
+            Ok(Some(source)) => self.install_squirrel(Some(source)),
+            Ok(None) => {}
+            Err(error) => self.update_notice(&error.to_string(), true, false),
+        }
+    }
+
+    fn install_squirrel(&mut self, source: Option<PathBuf>) {
+        if self.squirrel_pack_work.is_none() {
+            let path = self.squirrel_pack_path.clone();
+            let description = if source.is_some() {
+                "Устанавливаем пак из файла"
+            } else {
+                "Скачиваем пак анимаций"
+            };
+            let transfer = Arc::new(long_visits::Transfer::default());
+            let worker_transfer = Arc::clone(&transfer);
+            match updates::start(move || {
+                long_visits::install(&path, source.as_deref(), &worker_transfer)
+            }) {
+                Ok(result) => {
+                    let dialog =
+                        PackProgressDialog::open(self.window, long_visits::NAME, description).ok();
+                    if let Some(dialog) = &dialog {
+                        dialog.update(transfer.received(), long_visits::FULL_SIZE);
+                    }
+                    self.squirrel_pack_work = Some(PackWork {
+                        result,
+                        transfer,
+                        dialog,
+                        last_percent: 0,
+                    });
+                    self.update_tray();
+                    self.sync_squirrel_pack_controls();
+                    unsafe { SetTimer(self.window, SQUIRREL_PACK_TIMER, 150, None) };
+                }
+                Err(error) => {
+                    self.update_notice(
+                        &format!("Не удалось начать установку.\n{error}"),
+                        true,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    fn poll_squirrel_pack(&mut self) {
+        let Some(work) = self.squirrel_pack_work.as_mut() else {
+            return;
+        };
+        if let Some(dialog) = &work.dialog {
+            if dialog.cancelled() {
+                work.transfer.cancel();
+            } else {
+                dialog.update(work.transfer.received(), long_visits::FULL_SIZE);
+            }
+        }
+        let result = match work.result.try_recv() {
+            Err(TryRecvError::Empty) => {
+                let percent = (work.transfer.received() as u64 * 100
+                    / long_visits::FULL_SIZE as u64) as usize;
+                if percent != work.last_percent {
+                    work.last_percent = percent;
+                    self.update_tray();
+                    self.sync_squirrel_pack_controls();
+                }
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {
+                long_visits::remove_staging(&self.squirrel_pack_path);
+                Err(io::Error::other("Установка прервалась."))
+            }
+            Ok(result) => result.and_then(|()| long_visits::Pack::open(&self.squirrel_pack_path)),
+        };
+        self.squirrel_pack_work = None;
+        unsafe { KillTimer(self.window, SQUIRREL_PACK_TIMER) };
+        self.update_tray();
+        match result {
+            Ok(pack) => {
+                self.squirrel_pack = Some(pack);
+                self.squirrel.reset();
+                self.refresh_tree(false);
+                self.sync_glow_timer();
+                self.update_notice("Пак «Лесные визиты» установлен.", false, false);
+                self.download_or_preview_squirrel();
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                self.update_notice(
+                    &format!("Не удалось установить пак «Лесные визиты».\n{error}"),
+                    true,
+                    false,
+                );
+            }
+        }
+        self.sync_squirrel_pack_controls();
     }
 
     fn check_updates_if_due(&mut self, now: i64) {
@@ -1433,10 +1842,37 @@ impl App {
             if self.settings.squirrel != SquirrelMode::Off {
                 item(MENU_FEED, "Угостить белочку", MF_STRING);
             }
+            let (label, flags) = if let Some(work) = &self.squirrel_pack_work {
+                (
+                    format!("«{}» · {}%", long_visits::NAME, work.last_percent),
+                    MF_GRAYED,
+                )
+            } else if self.squirrel_pack.is_some() {
+                (
+                    format!("Показать визит из пака «{}»", long_visits::NAME),
+                    if self.can_preview_squirrel() {
+                        MF_STRING
+                    } else {
+                        MF_GRAYED
+                    },
+                )
+            } else {
+                (format!("Скачать пак «{}»…", long_visits::NAME), MF_STRING)
+            };
+            item(MENU_SHOW_LONG_VISIT, &label, flags);
+            item(
+                MENU_INSTALL_SQUIRREL_FROM_FILE,
+                "Установить пак из файла…",
+                if self.squirrel_pack_work.is_some() {
+                    MF_GRAYED
+                } else {
+                    MF_STRING
+                },
+            );
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            let snooze = self
-                .last
-                .is_some_and(|(_, time)| time.elapsed() < Duration::from_secs(300));
+            let snooze = self.last.as_ref().is_some_and(|(_, time)| {
+                self.settings.reminders_enabled && time.elapsed() < Duration::from_secs(300)
+            });
             item(
                 MENU_SNOOZE,
                 "Напомнить через 5 минут",
@@ -1453,6 +1889,7 @@ impl App {
             );
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             self.update_menu(menu);
+            item(MENU_ABOUT, "О программе…", MF_STRING);
             item(MENU_QUIT, "Выйти", MF_STRING);
             let mut point = POINT::default();
             GetCursorPos(&mut point);
@@ -1541,17 +1978,16 @@ impl App {
                 self.update_tray();
             }
             MENU_FEED => self.feed_squirrel(),
-            MENU_SNOOZE => {
-                if let Some((index, _)) = self
+            MENU_SHOW_LONG_VISIT => self.download_or_preview_squirrel(),
+            MENU_INSTALL_SQUIRREL_FROM_FILE => self.choose_squirrel_pack(self.window),
+            MENU_SNOOZE if self.settings.reminders_enabled => {
+                if let Some((reminder, _)) = self
                     .last
                     .take()
                     .filter(|(_, time)| time.elapsed() < Duration::from_secs(300))
                 {
                     let now = Local::now();
-                    self.snooze = Some(Scheduled {
-                        at: now + CalendarDuration::minutes(5),
-                        index,
-                    });
+                    self.snooze = Some((now + CalendarDuration::minutes(5), reminder));
                     self.arm_clock(now);
                     self.update_tray();
                 }
@@ -1560,6 +1996,14 @@ impl App {
                 self.quiet_until =
                     (!self.quiet()).then(|| Instant::now() + Duration::from_secs(3600))
             }
+            MENU_ABOUT => unsafe {
+                MessageBoxW(
+                    self.window,
+                    wide(ABOUT_TEXT).as_ptr(),
+                    wide("О программе «Ёлочка»").as_ptr(),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            },
             MENU_QUIT => unsafe { PostQuitMessage(0) },
             _ => {}
         }
@@ -1585,19 +2029,17 @@ impl App {
         }
     }
 
-    fn remind(&mut self, index: usize) {
+    fn remind(&mut self, reminder: Reminder) {
         let mut state = QUNS_ACCEPTS_NOTIFICATIONS;
-        self.last = Some((index, Instant::now()));
+        self.last = Some((reminder.clone(), Instant::now()));
         self.update_tray();
         unsafe { SHQueryUserNotificationState(&mut state) };
         if self.hidden_until.is_some() || state != QUNS_ACCEPTS_NOTIFICATIONS && state != QUNS_APP {
             return;
         }
-        let reminder = self.settings.reminders[index].clone();
         let quiet = self.quiet();
         self.start_effect(
-            &reminder.label,
-            reminder.lunch,
+            &reminder,
             self.settings.fullscreen && !quiet,
             self.settings.sound && !quiet,
             &self.settings.reminder_screen.clone(),
@@ -1606,19 +2048,17 @@ impl App {
 
     pub(crate) fn preview_reminder(
         &mut self,
-        label: &str,
-        lunch: bool,
+        reminder: &Reminder,
         full: bool,
         sound: bool,
         screen: &ReminderScreen,
     ) {
-        self.start_effect(label, lunch, full, sound, screen);
+        self.start_effect(reminder, full, sound, screen);
     }
 
     fn start_effect(
         &mut self,
-        label: &str,
-        lunch: bool,
+        reminder: &Reminder,
         full: bool,
         sound: bool,
         screen: &ReminderScreen,
@@ -1626,6 +2066,7 @@ impl App {
         if self.hidden_until.is_some() {
             return;
         }
+        let lunch = reminder.lunch;
         self.remove_effect();
         let target = match screen {
             ReminderScreen::Tree => None,
@@ -1641,7 +2082,10 @@ impl App {
         let (width, height) = if full {
             (mw.clamp(160, 1010), mh.clamp(120, 605))
         } else {
-            (scale(242, target.dpi), scale(65, target.dpi))
+            (
+                scale(338, target.dpi).min(mw),
+                scale(86, target.dpi).min(mh),
+            )
         };
         let (x, y) = if full {
             (
@@ -1697,18 +2141,20 @@ impl App {
                     ShowWindow(dim, SW_SHOWNOACTIVATE);
                 }
             }
-            let headline = if lunch {
-                "ОБЕД"
-            } else {
-                "ОТРАБОТАНО"
-            };
-            let size = (width / 11).min(height / 7);
+            let headline = &reminder.label;
             let line = RECT {
-                left: 0,
-                top: height * 51 / 100,
-                right: width,
+                left: width / 14,
+                top: height * 50 / 100,
+                right: width - width / 14,
                 bottom: height * 76 / 100,
             };
+            let size = platform::fit_font_size(
+                headline,
+                line,
+                "Segoe UI Black",
+                (height / 7).max(1),
+                true,
+            );
             let shadow = RECT {
                 top: line.top + 3,
                 bottom: line.bottom + 3,
@@ -1739,9 +2185,9 @@ impl App {
             );
             text(
                 &mut title,
-                label,
+                &reminder.time(),
                 RECT {
-                    top: line.bottom - size / 6,
+                    top: line.bottom,
                     bottom: height * 86 / 100,
                     ..line
                 },
@@ -1751,22 +2197,7 @@ impl App {
                 false,
             );
         } else {
-            art::fill(&mut title, 0, 0, width, height, [45, 32, 28, 240]);
-            art::fill(&mut title, 0, 0, width, 2, [246, 196, 116, 255]);
-            text(
-                &mut title,
-                label,
-                RECT {
-                    left: 9,
-                    top: 2,
-                    right: width - 9,
-                    bottom: height,
-                },
-                "Georgia",
-                height / 3,
-                [255, 231, 183, 255],
-                true,
-            );
+            title = reminder_tag(width, height, reminder);
         }
         if sound {
             unsafe { MessageBeep(MB_OK) };
@@ -1790,7 +2221,7 @@ impl App {
             SetTimer(
                 self.window,
                 EFFECT_TIMER,
-                if full { 38 } else { 2125 },
+                if full { 38 } else { 4200 },
                 None,
             );
         }
@@ -1801,12 +2232,18 @@ impl App {
             return;
         };
         let elapsed = effect.start.elapsed().as_secs_f32();
-        if elapsed >= EFFECT_LENGTH {
+        let duration = if effect.full {
+            EFFECT_LENGTH
+        } else {
+            TAG_LENGTH
+        };
+        if elapsed >= duration {
             let highlight = !effect.full;
             self.remove_effect();
             if highlight {
                 self.refresh_tree(false);
             }
+            self.restore_tree_order();
             return;
         }
         if effect.full {
@@ -1821,7 +2258,12 @@ impl App {
                 imageops::overlay(&mut effect.frame, &effect.title, 0, 0);
             }
         }
-        let opacity = ((EFFECT_LENGTH - elapsed) * 4.0 * 255.0).clamp(0.0, 255.0) as u8;
+        if !effect.full && duration - elapsed <= 0.35 {
+            unsafe {
+                SetTimer(self.window, EFFECT_TIMER, 38, None);
+            }
+        }
+        let opacity = ((duration - elapsed) * 4.0 * 255.0).clamp(0.0, 255.0) as u8;
         effect.surface.load(&effect.frame);
         effect
             .surface
@@ -1854,8 +2296,88 @@ impl App {
     }
 }
 
+fn reminder_tag(width: i32, height: i32, reminder: &Reminder) -> RgbaImage {
+    let mut tag = RgbaImage::new(width as u32, height as u32);
+    let edge = (height / 12).max(1);
+    let seal = (height * 8 / 9).min(width / 3);
+    let border = [168, 117, 67, 255];
+    let paper = [255, 242, 213, 255];
+    let ink = [59, 38, 29, 255];
+    let ribbon = if reminder.lunch {
+        [129, 42, 48, 255]
+    } else {
+        [41, 79, 63, 255]
+    };
+
+    for y in 0..height {
+        let inset = (edge - y.min(height - 1 - y)).max(0);
+        art::fill(&mut tag, inset, y, width - inset * 2, 1, border);
+        if (2..height - 2).contains(&y) {
+            art::fill(&mut tag, inset + 2, y, width - (inset + 2) * 2, 1, paper);
+            art::fill(&mut tag, inset + 2, y, seal - inset - 2, 1, ribbon);
+        }
+    }
+
+    let seal_line = RECT {
+        left: 4,
+        top: edge,
+        right: seal,
+        bottom: height / 2 + edge,
+    };
+    text(
+        &mut tag,
+        "✦",
+        seal_line,
+        "Segoe UI Symbol",
+        (height / 4).max(1),
+        paper,
+        false,
+    );
+    text(
+        &mut tag,
+        &reminder.time(),
+        RECT {
+            top: seal_line.bottom,
+            bottom: height - edge,
+            ..seal_line
+        },
+        "Segoe UI",
+        (height / 5).max(1),
+        paper,
+        true,
+    );
+    let caption = RECT {
+        left: seal + edge,
+        top: 2,
+        right: width - edge,
+        bottom: height - 2,
+    };
+    let size = platform::fit_font_size(
+        &reminder.label,
+        caption,
+        "Georgia",
+        (height / 3).max(1),
+        true,
+    );
+    text(
+        &mut tag,
+        &reminder.label,
+        caption,
+        "Georgia",
+        size,
+        ink,
+        true,
+    );
+    tag
+}
+
 impl Drop for App {
     fn drop(&mut self) {
+        if let Some(work) = self.squirrel_pack_work.take() {
+            work.transfer.cancel();
+            drop(work);
+            long_visits::remove_staging(&self.squirrel_pack_path);
+        }
         self.remove_effect();
         self.squirrel_target = None;
         self.squirrel_bubble = None;
@@ -1923,6 +2445,43 @@ fn create_popup(
     }
 }
 
+fn actor_target(mask: &image::GrayImage) -> Option<art::PositionedSprite> {
+    let (mut left, mut top) = mask.dimensions();
+    let (mut right, mut bottom) = (0, 0);
+    for (x, y, pixel) in mask.enumerate_pixels() {
+        if pixel[0] >= 128 {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+        }
+    }
+    (left < right && top < bottom).then(|| art::PositionedSprite {
+        x: left as i32,
+        y: top as i32,
+        image: RgbaImage::from_fn(right - left, bottom - top, |x, y| {
+            image::Rgba([
+                0,
+                0,
+                0,
+                if mask[(left + x, top + y)][0] >= 128 {
+                    255
+                } else {
+                    0
+                },
+            ])
+        }),
+    })
+}
+
+fn sprite_pixel_opaque(image: &RgbaImage, x: i32, y: i32) -> bool {
+    u32::try_from(x)
+        .ok()
+        .zip(u32::try_from(y).ok())
+        .and_then(|(px, py)| image.get_pixel_checked(px, py))
+        .is_some_and(|pixel| pixel[3] != 0)
+}
+
 unsafe extern "system" fn squirrel_proc(
     window: HWND,
     msg: u32,
@@ -1930,6 +2489,19 @@ unsafe extern "system" fn squirrel_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_NCHITTEST => {
+            let hit = with_app(|app| {
+                app.squirrel_target
+                    .as_ref()
+                    .is_some_and(|target| target.hovered(point_from(lparam)))
+            })
+            .unwrap_or(false);
+            if hit {
+                HTCLIENT as LRESULT
+            } else {
+                HTTRANSPARENT as LRESULT
+            }
+        }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_SETCURSOR => {
             unsafe {
@@ -1943,17 +2515,26 @@ unsafe extern "system" fn squirrel_proc(
                     return;
                 };
                 if msg == WM_LBUTTONDOWN {
-                    target.pressed = target.hit(point_from(lparam));
-                    if target.pressed {
+                    let point = point_from(lparam);
+                    if target.hit(point) {
+                        target.pressed = Some(POINT {
+                            x: target.position.x + point.x,
+                            y: target.position.y + point.y,
+                        });
                         unsafe {
                             SetCapture(window);
                         }
                     }
                 } else {
-                    let was_pressed = std::mem::take(&mut target.pressed);
+                    let press = target.pressed.take();
+                    let point = point_from(lparam);
                     let clicked = msg == WM_LBUTTONUP
-                        && was_pressed
-                        && target.hit(point_from(lparam))
+                        && press.is_some_and(|press| {
+                            target.hit(point)
+                                || target.opacity == 1
+                                    && press.x.abs_diff(target.position.x + point.x) <= 3
+                                    && press.y.abs_diff(target.position.y + point.y) <= 3
+                        })
                         && unsafe { IsWindowVisible(window) != 0 };
                     if unsafe { GetCapture() } == window {
                         unsafe {
@@ -1971,15 +2552,27 @@ unsafe extern "system" fn squirrel_proc(
     }
 }
 
+fn tree_is_topmost(window: HWND) -> bool {
+    unsafe { (GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0 }
+}
+
 unsafe extern "system" fn tree_proc(
     window: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Defer recovery so SetWindowPos doesn't reenter the current position change.
+    if msg == WM_WINDOWPOSCHANGED
+        && unsafe { IsWindowVisible(window) != 0 }
+        && !tree_is_topmost(window)
+    {
+        unsafe { PostMessageW(window, RESTORE_TREE_ORDER, 0, 0) };
+    }
     let handled = with_app(|app| {
         if msg == app.taskbar_created && app.taskbar_created != 0 {
             app.add_tray();
+            app.restore_tree_order();
             return true;
         }
         match msg {
@@ -1989,14 +2582,27 @@ unsafe extern "system" fn tree_proc(
                 _ => {}
             },
             WM_COMMAND => app.command(wparam as u16 as u32),
+            RESTORE_TREE_ORDER => app.restore_tree_order_if_needed(),
             WM_TIMER => match wparam {
-                CLOCK_TIMER => app.clock(),
-                GLOW_TIMER => app.refresh_tree(false),
+                CLOCK_TIMER => {
+                    app.clock();
+                    app.restore_tree_order_if_needed();
+                }
+                GLOW_TIMER if !app.squirrel.has_packed_visit() => {
+                    app.refresh_tree(false);
+                }
                 EFFECT_TIMER => app.effect_tick(),
                 SQUIRREL_TIMER => app.squirrel_tick(),
                 UPDATE_TIMER => app.poll_update(),
+                SQUIRREL_PACK_TIMER => app.poll_squirrel_pack(),
                 _ => {}
             },
+            WM_POWERBROADCAST
+                if matches!(wparam as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) =>
+            {
+                app.restore_clock();
+                app.display_changed();
+            }
             WM_TIMECHANGE | WM_POWERBROADCAST => {
                 app.restore_clock();
                 app.refresh_tree(true);
@@ -2013,6 +2619,7 @@ unsafe extern "system" fn tree_proc(
                     app.locked = false;
                     app.restore_clock();
                     app.clock();
+                    app.restore_tree_order();
                     app.sync_glow_timer();
                 }
                 _ => {}
@@ -2077,5 +2684,237 @@ fn main() {
                 MB_OK | MB_ICONERROR,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn squirrel_hit_test_accepts_opaque_and_passes_through_transparent_pixels() {
+        let mut mask = RgbaImage::new(4, 4);
+        mask.put_pixel(2, 1, Rgba([180, 90, 40, 255]));
+        assert!(sprite_pixel_opaque(&mask, 2, 1));
+        assert!(!sprite_pixel_opaque(&mask, 0, 0));
+        assert!(!sprite_pixel_opaque(&mask, -1, 1));
+        assert!(!sprite_pixel_opaque(&mask, 4, 1));
+    }
+
+    #[test]
+    fn installed_pack_windows_clicks_reach_feeding_and_save_once() {
+        let Some(pack_path) = std::env::var_os("ELOCHKA_TEST_PACK") else {
+            return;
+        };
+        let fixture = long_visits::test_pack(1, 4);
+        let profile = fixture.path.with_extension("profile");
+        std::fs::create_dir(&profile).unwrap();
+        let installed_pack = profile.join(long_visits::ASSET);
+        let settings_path = profile.join("settings.json");
+        struct TestProfile(PathBuf);
+        impl Drop for TestProfile {
+            fn drop(&mut self) {
+                APP.with(|cell| drop(cell.borrow_mut().take()));
+                for name in ["settings.json", long_visits::ASSET] {
+                    let _ = std::fs::remove_file(self.0.join(name));
+                }
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+        let _profile = TestProfile(profile);
+        let mut app = App::create(settings_path.clone(), &settings_path).unwrap();
+        assert!(app.squirrel_pack.is_none());
+        app.install_squirrel(Some(PathBuf::from(pack_path)));
+        let work = app.squirrel_pack_work.as_ref().unwrap();
+        let transfer = Arc::clone(&work.transfer);
+        assert!(work.dialog.is_some(), "could not open the progress dialog");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.squirrel_pack_work.is_some() && Instant::now() < deadline {
+            app.poll_squirrel_pack();
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(transfer.received(), long_visits::FULL_SIZE);
+        assert!(installed_pack.exists());
+        assert!(!installed_pack.with_extension("pack.tmp").exists());
+        assert!(app.squirrel_pack.as_ref().unwrap().is_full());
+        eprintln!("Windows monitor DPI: {}", app.monitor.dpi);
+        app.settings.squirrel = SquirrelMode::Hover;
+        app.settings.placement = Placement::from_origin(
+            app.monitor.work,
+            app.inset(),
+            app.tree_size(),
+            POINT {
+                x: app.monitor.work.left,
+                y: app.monitor.work.top,
+            },
+        );
+        APP.with(|cell| *cell.borrow_mut() = Some(app));
+
+        for (route, (request_block, feed_block, sample_tick)) in
+            [(8, 12, 150), (17, 19, 289), (23, 25, 255)]
+                .into_iter()
+                .enumerate()
+        {
+            let start = Instant::now();
+            let (window, origin, opaque, transparent) = with_app(|app| {
+                app.squirrel.reset();
+                app.settings.height = if route == 2 { 468 } else { 200 };
+                let poll = |app: &mut App, now| {
+                    app.squirrel
+                        .poll_with_pack(SquirrelMode::Hover, true, false, now, false, true)
+                };
+                poll(app, start - Duration::from_secs(1));
+                assert!(poll(app, start));
+                for tick in 1..=sample_tick {
+                    poll(
+                        app,
+                        start + Duration::from_millis((tick * 1000_u64).div_ceil(24)),
+                    );
+                }
+                assert_eq!(
+                    app.squirrel.packed_pose().unwrap().frame.clip,
+                    request_block
+                );
+                app.refresh_tree(true);
+                let target = app.squirrel_target.as_ref().unwrap();
+                assert_eq!(target.opacity, 1);
+                let mut points = target.mask.enumerate_pixels();
+                let (x, y, _) = points.find(|(_, _, rgba)| rgba[3] == 255).unwrap();
+                let opaque = POINT {
+                    x: x as i32,
+                    y: y as i32,
+                };
+                let (x, y, _) = target
+                    .mask
+                    .enumerate_pixels()
+                    .find(|(_, _, rgba)| rgba[3] == 0)
+                    .unwrap();
+                let transparent = POINT {
+                    x: x as i32,
+                    y: y as i32,
+                };
+                (target.window, target.position, opaque, transparent)
+            })
+            .unwrap();
+            let coordinates =
+                |x: i32, y: i32| (x as u16 as u32 | ((y as u16 as u32) << 16)) as LPARAM;
+            unsafe {
+                assert_eq!(
+                    SendMessageW(
+                        window,
+                        WM_NCHITTEST,
+                        0,
+                        coordinates(origin.x + opaque.x, origin.y + opaque.y)
+                    ),
+                    HTCLIENT as LRESULT
+                );
+                assert_eq!(
+                    SendMessageW(
+                        window,
+                        WM_NCHITTEST,
+                        0,
+                        coordinates(origin.x + transparent.x, origin.y + transparent.y)
+                    ),
+                    HTTRANSPARENT as LRESULT
+                );
+                assert_eq!(
+                    WindowFromPoint(POINT {
+                        x: origin.x + opaque.x,
+                        y: origin.y + opaque.y
+                    }),
+                    window
+                );
+                assert_ne!(
+                    WindowFromPoint(POINT {
+                        x: origin.x + transparent.x,
+                        y: origin.y + transparent.y
+                    }),
+                    window
+                );
+                SendMessageW(
+                    window,
+                    WM_LBUTTONDOWN,
+                    0,
+                    coordinates(transparent.x, transparent.y),
+                );
+                SendMessageW(
+                    window,
+                    WM_LBUTTONUP,
+                    0,
+                    coordinates(transparent.x, transparent.y),
+                );
+            }
+            assert_eq!(
+                with_app(|app| app.settings.squirrel_days.len()),
+                Some(usize::from(route > 0))
+            );
+            unsafe {
+                SendMessageW(window, WM_LBUTTONDOWN, 0, coordinates(opaque.x, opaque.y));
+                SendMessageW(window, WM_LBUTTONUP, 0, coordinates(opaque.x, opaque.y));
+            }
+            with_app(|app| {
+                assert_eq!(app.settings.squirrel_days.len(), 1);
+                assert!(!app.squirrel.packed_pose().unwrap().clickable);
+                for tick in sample_tick + 1..sample_tick + 300 {
+                    app.squirrel.poll_with_pack(
+                        SquirrelMode::Hover,
+                        true,
+                        false,
+                        start + Duration::from_millis((tick * 1000_u64).div_ceil(24)),
+                        true,
+                        true,
+                    );
+                    if let Some(pose) = app.squirrel.packed_pose()
+                        && pose.phrase.is_some()
+                    {
+                        assert_eq!(pose.frame.clip, feed_block);
+                        app.refresh_tree(false);
+                        assert!(app.squirrel_bubble.is_some());
+                        return;
+                    }
+                }
+                panic!("feeding did not show its thanks caption");
+            })
+            .unwrap();
+        }
+        let tree = with_app(|app| {
+            app.squirrel.reset();
+            app.window
+        })
+        .unwrap();
+        let tray_feed = Instant::now();
+        unsafe { SendMessageW(tree, WM_COMMAND, MENU_FEED as WPARAM, 0) };
+        with_app(|app| {
+            for tick in 1..300 {
+                app.squirrel.poll_with_pack(
+                    SquirrelMode::Hover,
+                    false,
+                    false,
+                    tray_feed + Duration::from_millis((tick * 1000_u64).div_ceil(24)),
+                    true,
+                    true,
+                );
+                if let Some(pose) = app.squirrel.packed_pose()
+                    && pose.phrase.is_some()
+                {
+                    assert_eq!(pose.frame.clip, 14);
+                    assert_eq!(app.settings.squirrel_days.len(), 1);
+                    return;
+                }
+            }
+            panic!("tray feed did not show a caption after the jump");
+        })
+        .unwrap();
+        assert_eq!(Settings::load(&settings_path).0.squirrel_days.len(), 1);
+    }
+
+    #[test]
+    fn about_text_reports_version_without_3d_model_attribution() {
+        assert!(ABOUT_TEXT.contains(env!("CARGO_PKG_VERSION")));
+        assert!(!ABOUT_TEXT.contains("MajorNightmare"));
+        assert!(!ABOUT_TEXT.contains("blendswap.com"));
+        assert!(!ABOUT_TEXT.contains("3D-модель"));
+        assert!(!ABOUT_TEXT.contains("CC BY 4.0"));
     }
 }

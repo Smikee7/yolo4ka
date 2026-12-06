@@ -1,15 +1,17 @@
 use crate::{
-    App, art,
+    App, SquirrelPackStatus, art,
     model::{
-        Design, Garland, Lights, Look, MAX_STRAND_POINTS, Ornament, OrnamentKind, ReminderScreen,
-        SavedDesign, Silhouette, SquirrelMode, Stand, Strand, TREE_RATIO, Theme, Topper, wide,
+        Design, Garland, Lights, Look, MAX_STRAND_POINTS, Ornament, OrnamentKind, Reminder,
+        ReminderScreen, SavedDesign, Silhouette, SquirrelMode, Stand, Strand, TREE_RATIO, Theme,
+        Topper, wide,
     },
     platform::{
         Surface, button_checked, control_text, font, monitor_for, monitors, point_from, scale,
-        set_checked,
+        set_checked, set_window_long_ptr,
     },
     register,
     snow::Snowfall,
+    squirrel::Reward,
     with_app,
 };
 use chrono::Local;
@@ -52,6 +54,8 @@ const COASTAL_PAGE: u8 = 12;
 const QUICK_PAGE: u8 = 13;
 const TREE_PAGES: u8 = 14;
 const QUICK_LIBRARY: u8 = 15;
+const REWARD_PAGE: u8 = 16;
+const REWARD_CATEGORY: usize = 4;
 const PREVIEW_TIMER: usize = 11;
 const GALLERY_DRAG: u32 = WM_APP + 18;
 const LOOK_NAVIGATE: u32 = WM_APP + 19;
@@ -86,8 +90,11 @@ const FULL: u32 = 131;
 const SOUND: u32 = 132;
 const STARTUP: u32 = 133;
 const APPLY: u32 = 134;
-const TEST_BREAK: u32 = 135;
-const TEST_LUNCH: u32 = 136;
+const TEST_REMINDER: u32 = 135;
+const REMINDER_LIST: u32 = 136;
+const REMINDER_ADD: u32 = 137;
+const REMINDER_REMOVE: u32 = 138;
+const REMINDER_LUNCH: u32 = 139;
 const DAY: u32 = 140;
 const TIME: u32 = 150;
 const LABEL: u32 = 160;
@@ -143,6 +150,12 @@ const STRAND_GUIDE: u32 = 270;
 const STRAND_PLAY: u32 = 271;
 const RESET_TOPPER: u32 = 272;
 const DIM_NEEDLES: u32 = 273;
+const SQUIRREL_REWARD: u32 = 274;
+const SHOW_REWARDS: u32 = 275;
+const REWARD_LIGHT: u32 = 278;
+const PACK_STATUS: u32 = 279;
+const PACK_PRIMARY: u32 = 280;
+const PACK_FILE: u32 = 281;
 
 const WINDOW_W: i32 = 1140;
 const WINDOW_H: i32 = 748;
@@ -239,6 +252,7 @@ struct Control {
     id: u32,
     window: HWND,
     page: u8,
+    checkbox: bool,
 }
 
 struct Snapshot {
@@ -257,12 +271,14 @@ pub struct Editor {
     page: u8,
     controls: Vec<Control>,
     preview: Option<Surface>,
-    preview_base: Option<RgbaImage>,
+    preview_base: Option<art::TreeArt>,
+    reward_phase: Option<usize>,
     preview_frame: Option<RgbaImage>,
     stage: Option<Surface>,
     board_frame: Option<Surface>,
     look_thumbs: Vec<Option<Surface>>,
     toy_thumbs: [Vec<Option<Surface>>; 2],
+    firefly_thumb: Option<Surface>,
     selected_look: Option<Look>,
     look_scroll: usize,
     look_wheel: i32,
@@ -284,6 +300,8 @@ pub struct Editor {
     range_drag: Option<u32>,
     displays: Vec<String>,
     reminder_displays: Vec<String>,
+    reminders: Vec<Reminder>,
+    active_reminder: Option<usize>,
     strand_index: usize,
     listed_strands: Option<usize>,
     drawing_strand: bool,
@@ -298,21 +316,30 @@ pub fn register_window(instance: HINSTANCE, icon: HICON) -> io::Result<()> {
 pub fn open(app: &mut App) {
     let monitor = monitor_for(&app.settings.monitor);
     let area = monitor.work;
-    let fit = (((area.bottom - area.top - 26) * 96 / WINDOW_H)
-        .min((area.right - area.left - 26) * 96 / WINDOW_W))
-    .max(56) as u32;
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    let ex_style = WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME;
+    let mut frame = RECT::default();
+    unsafe { AdjustWindowRectEx(&mut frame, style, 0, ex_style) };
+    let frame_width = frame.right - frame.left;
+    let frame_height = frame.bottom - frame.top;
+    let fit = (((area.bottom - area.top - frame_height - 12) * 96 / WINDOW_H)
+        .min((area.right - area.left - frame_width - 12) * 96 / WINDOW_W))
+    .max(1) as u32;
     let dpi = monitor.dpi.min(fit);
-    let (width, height) = (scale(WINDOW_W, dpi), scale(WINDOW_H, dpi));
+    let (width, height) = (
+        scale(WINDOW_W, dpi) + frame_width,
+        scale(WINDOW_H, dpi) + frame_height,
+    );
     let (x, y) = (
         area.left + (area.right - area.left - width) / 2,
         area.top + (area.bottom - area.top - height) / 2,
     );
     let window = unsafe {
         CreateWindowExW(
-            WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
+            ex_style,
             wide(CLASS).as_ptr(),
             wide("Настройки ёлочки").as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+            style,
             x,
             y,
             width,
@@ -343,7 +370,7 @@ pub fn open(app: &mut App) {
         dpi,
     });
     unsafe {
-        SetWindowLongPtrW(window, GWLP_USERDATA, Rc::as_ptr(&chrome) as isize);
+        set_window_long_ptr(window, GWLP_USERDATA, Rc::as_ptr(&chrome) as isize);
     }
     let mut editor = Editor {
         window,
@@ -357,11 +384,13 @@ pub fn open(app: &mut App) {
         controls: Vec::new(),
         preview: None,
         preview_base: None,
+        reward_phase: None,
         preview_frame: None,
         stage: None,
         board_frame: None,
         look_thumbs: Vec::new(),
         toy_thumbs: [Vec::new(), Vec::new()],
+        firefly_thumb: None,
         selected_look: app.settings.current_builtin(),
         look_scroll: 0,
         look_wheel: 0,
@@ -383,6 +412,8 @@ pub fn open(app: &mut App) {
         range_drag: None,
         displays: Vec::new(),
         reminder_displays: Vec::new(),
+        reminders: Vec::new(),
+        active_reminder: None,
         strand_index: 0,
         listed_strands: None,
         drawing_strand: false,
@@ -442,6 +473,7 @@ impl Editor {
         let theme = if dark { theme.as_ptr() } else { null() };
         let combo_theme = wide("DarkMode_CFD");
         let combo_theme = if dark { combo_theme.as_ptr() } else { null() };
+        let no_theme = wide("");
         unsafe {
             let value = (&enabled as *const i32).cast();
             let size = size_of::<i32>() as u32;
@@ -462,13 +494,16 @@ impl Editor {
                 if GetComboBoxInfo(control.window, &mut combo) != 0 {
                     SetWindowTheme(control.window, combo_theme, null());
                     SetWindowTheme(combo.hwndList, theme, null());
+                } else if control.checkbox {
+                    if dark {
+                        SetWindowTheme(control.window, no_theme.as_ptr(), no_theme.as_ptr());
+                    } else {
+                        SetWindowTheme(control.window, null(), null());
+                    }
                 } else {
                     SetWindowTheme(control.window, theme, null());
                 }
-                if control.id == NAME
-                    || (TIME..TIME + 3).contains(&control.id)
-                    || (LABEL..LABEL + 3).contains(&control.id)
-                {
+                if matches!(control.id, NAME | TIME | LABEL | REMINDER_LIST) {
                     let ex = GetWindowLongPtrW(control.window, GWL_EXSTYLE) as u32;
                     let changed = if dark {
                         ex & !WS_EX_CLIENTEDGE
@@ -476,7 +511,7 @@ impl Editor {
                         ex | WS_EX_CLIENTEDGE
                     };
                     if changed != ex {
-                        SetWindowLongPtrW(control.window, GWL_EXSTYLE, changed as isize);
+                        set_window_long_ptr(control.window, GWL_EXSTYLE, changed as isize);
                         SetWindowPos(
                             control.window,
                             null_mut(),
@@ -504,7 +539,7 @@ impl Editor {
                 self.window,
                 null(),
                 null_mut(),
-                RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
             );
         }
     }
@@ -570,6 +605,7 @@ impl Editor {
                 "Советское стекло",
                 "Фактуры",
                 "Неоновое побережье",
+                "Подарки белочки",
             ],
         );
         self.select(TOY_CATEGORY, 0);
@@ -594,10 +630,12 @@ impl Editor {
             [200, LOOK_TOP, 14, LOOK_STEP * LOOKS_VISIBLE as i32 - 7],
             WS_TABSTOP | SBS_VERT as u32,
         );
-        let mut catalog_slots = [0; 4];
+        let mut catalog_slots = [0; 5];
         for (index, &(kind, title)) in OrnamentKind::ALL.iter().enumerate() {
             let id = TOY_FIRST + index as u32;
-            let (category, page) = if kind.is_vintage() {
+            let (category, page) = if Reward::for_ornament(kind).is_some() {
+                (REWARD_CATEGORY, REWARD_PAGE)
+            } else if kind.is_vintage() {
                 (1, GLASS_PAGE)
             } else if kind.is_textured() {
                 (2, TEXTURE_PAGE)
@@ -620,6 +658,7 @@ impl Editor {
                 }
             }
         }
+        self.tile(REWARD_PAGE, REWARD_LIGHT, "Светлячки", [18, 302, 196, 48]);
         self.label(
             TOY_CATALOG,
             0,
@@ -647,27 +686,27 @@ impl Editor {
                 [852, 136 + index as i32 * 31, 257, 28],
             );
         }
-        self.label(LIGHT_PANE, 0, "Цвет лампочек", [854, 292, 249, 20]);
+        self.label(LIGHT_PANE, 0, "Цвет лампочек", [854, 323, 249, 20]);
         self.combo(
             LIGHT_PANE,
             LIGHTS,
-            [852, 314, 172, 172],
+            [852, 345, 172, 172],
             &Lights::ALL.map(|(_, label)| label),
         );
-        self.tile(LIGHT_PANE, CUSTOM_COLOR, "Цвет…", [1031, 313, 78, 27]);
+        self.tile(LIGHT_PANE, CUSTOM_COLOR, "Цвет…", [1031, 344, 78, 27]);
 
-        self.label(LIGHT_PANE, BRIGHTNESS_VALUE, "Яркость", [854, 355, 249, 24]);
-        self.slider(LIGHT_PANE, BRIGHTNESS, [852, 378, 257, 28], 0, 100);
-        self.label(LIGHT_PANE, HALO_VALUE, "Ореол", [854, 414, 249, 24]);
-        self.slider(LIGHT_PANE, HALO, [852, 437, 257, 28], 0, 100);
-        self.label(LIGHT_PANE, SPEED_VALUE, "Скорость", [854, 473, 249, 24]);
-        self.slider(LIGHT_PANE, SPEED, [852, 496, 257, 28], 50, 200);
-        self.tile(LIGHT_PANE, PLAY, "Показать движение", [852, 536, 257, 33]);
+        self.label(LIGHT_PANE, BRIGHTNESS_VALUE, "Яркость", [854, 386, 249, 24]);
+        self.slider(LIGHT_PANE, BRIGHTNESS, [852, 409, 257, 28], 0, 100);
+        self.label(LIGHT_PANE, HALO_VALUE, "Ореол", [854, 445, 249, 24]);
+        self.slider(LIGHT_PANE, HALO, [852, 468, 257, 28], 0, 100);
+        self.label(LIGHT_PANE, SPEED_VALUE, "Скорость", [854, 504, 249, 24]);
+        self.slider(LIGHT_PANE, SPEED, [852, 527, 257, 28], 50, 200);
+        self.tile(LIGHT_PANE, PLAY, "Показать движение", [852, 567, 257, 33]);
         self.check(
             LIGHT_PANE,
             DECEMBER,
             "Декабрьские огоньки",
-            [854, 583, 254, 23],
+            [854, 614, 254, 23],
         );
 
         self.label(
@@ -733,15 +772,25 @@ impl Editor {
             "Вернуть на макушку",
             [852, 404, 257, 31],
         );
-        self.label(SCENE_PANE, 0, "Белочка", [854, 459, 252, 24]);
+        self.label(SCENE_PANE, 0, "Белочка", [854, 445, 252, 23]);
         self.combo(
             SCENE_PANE,
             SQUIRREL,
-            [852, 485, 257, 110],
+            [852, 468, 257, 110],
             &["Выключена", "Только при наведении", "Редкие появления"],
         );
-        self.tile(SCENE_PANE, FEED, "Угостить орехом", [852, 522, 257, 34]);
-        self.label(SCENE_PANE, SQUIRREL_STATUS, "", [854, 568, 255, 24]);
+        self.tile(SCENE_PANE, FEED, "Угостить орехом", [852, 504, 124, 32]);
+        self.label(SCENE_PANE, SQUIRREL_STATUS, "", [854, 541, 255, 22]);
+        self.label(SCENE_PANE, SQUIRREL_REWARD, "", [854, 564, 255, 24]);
+        self.tile(
+            SCENE_PANE,
+            SHOW_REWARDS,
+            "Подарки белочки",
+            [983, 504, 126, 32],
+        );
+        self.label(SCENE_PANE, PACK_STATUS, "", [854, 602, 255, 24]);
+        self.tile(SCENE_PANE, PACK_PRIMARY, "Скачать пак", [852, 629, 124, 32]);
+        self.tile(SCENE_PANE, PACK_FILE, "Из файла…", [983, 629, 126, 32]);
 
         self.label(STRAND_PANE, STRAND_GUIDE, "", [853, 110, 256, 25]);
         self.tile(
@@ -774,14 +823,9 @@ impl Editor {
             STRAND_PANE,
             STRAND_MODE,
             [852, 444, 257, 185],
-            &[
-                "Общий режим",
-                "Ровный свет",
-                "Дыхание",
-                "Перелив",
-                "Волна",
-                "Искры",
-            ],
+            &std::iter::once("Общий режим")
+                .chain(Garland::ALL.map(|(_, label)| label))
+                .collect::<Vec<_>>(),
         );
         self.tile(
             STRAND_PANE,
@@ -793,12 +837,7 @@ impl Editor {
         let p = OFFICE_PAGE;
         self.section(p, "Расписание", [26, 76, 500, 39]);
         self.section(p, "Как показывать", [625, 76, 485, 39]);
-        self.check(
-            p,
-            ENABLE,
-            "Напоминать о перерывах и обеде",
-            [28, 127, 510, 27],
-        );
+        self.check(p, ENABLE, "Включить напоминания", [28, 127, 510, 27]);
         self.label(p, 0, "Дни", [28, 175, 48, 25]);
         for (index, day) in ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
             .iter()
@@ -811,18 +850,24 @@ impl Editor {
                 [85 + index as i32 * 64, 174, 59, 26],
             );
         }
-        self.label(p, 0, "Время", [28, 221, 94, 22]);
-        self.label(p, 0, "Подпись", [137, 221, 220, 22]);
-        for index in 0..3 {
-            let index = index as u32;
-            self.input(p, TIME + index, [28, 250 + index as i32 * 49, 90, 32], 5);
-            self.input(
-                p,
-                LABEL + index,
-                [137, 250 + index as i32 * 49, 410, 32],
-                60,
-            );
+        let list = self.control(
+            p,
+            REMINDER_LIST,
+            "LISTBOX",
+            "",
+            [28, 220, 519, 140],
+            WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
+        );
+        unsafe {
+            set_window_long_ptr(list, GWL_EXSTYLE, WS_EX_CLIENTEDGE as isize);
         }
+        self.tile(p, REMINDER_ADD, "Добавить", [28, 374, 125, 34]);
+        self.tile(p, REMINDER_REMOVE, "Удалить", [163, 374, 125, 34]);
+        self.label(p, 0, "Время", [28, 424, 94, 22]);
+        self.label(p, 0, "Текст напоминания", [137, 424, 220, 22]);
+        self.input(p, TIME, [28, 450, 90, 32], 5);
+        self.input(p, LABEL, [137, 450, 410, 32], 60);
+        self.check(p, REMINDER_LUNCH, "Анимация обеда", [28, 497, 270, 27]);
         self.label(p, 0, "Экран напоминаний", [626, 129, 410, 25]);
         self.combo(p, REMINDER_SCREEN, [625, 156, 420, 220], &[]);
         self.check(p, FULL, "Полноэкранные эффекты", [626, 209, 420, 27]);
@@ -833,9 +878,8 @@ impl Editor {
             "Запускать при входе в Windows",
             [626, 306, 420, 27],
         );
-        self.tile(p, APPLY, "Сохранить напоминания", [28, 420, 222, 37]);
-        self.tile(p, TEST_BREAK, "Проверить перерыв", [625, 370, 179, 37]);
-        self.tile(p, TEST_LUNCH, "Проверить обед", [821, 370, 165, 37]);
+        self.tile(p, APPLY, "Сохранить напоминания", [28, 545, 222, 37]);
+        self.tile(p, TEST_REMINDER, "Показать выбранное", [625, 370, 215, 37]);
         self.update_monitors(&app.settings.monitor, &app.settings.reminder_screen);
     }
 
@@ -870,7 +914,13 @@ impl Editor {
             }
             window
         };
-        self.controls.push(Control { id, window, page });
+        let checkbox = class == "BUTTON" && (style & 0x0F) == BS_AUTOCHECKBOX as u32;
+        self.controls.push(Control {
+            id,
+            window,
+            page,
+            checkbox,
+        });
         window
     }
 
@@ -924,6 +974,13 @@ impl Editor {
             surface.load(&image);
             Some(surface)
         };
+        let fly_side = scale(27, self.dpi).max(1) as u32;
+        self.firefly_thumb = icon(image::imageops::resize(
+            art::firefly_sprite(),
+            fly_side,
+            fly_side,
+            image::imageops::FilterType::Lanczos3,
+        ));
         self.look_thumbs = Look::ALL
             .iter()
             .map(|(look, _, _)| {
@@ -931,9 +988,17 @@ impl Editor {
                 let design = Design::preset(*look);
                 let height = scale(53, self.dpi).max(1) as u32;
                 let width = (height as f32 * TREE_RATIO).round() as u32;
-                let mut image = assets.compose(width, height, theme, &design);
-                art::glow(&mut image, &design, theme, None, 0, false);
-                icon(image)
+                let mut tree = assets.compose(width, height, theme, &design);
+                art::glow(
+                    &mut tree.image,
+                    tree.ornament_mask.as_ref(),
+                    &design,
+                    theme,
+                    None,
+                    0,
+                    false,
+                );
+                icon(tree.image)
             })
             .collect();
         for theme in [Theme::Classic, Theme::Retro] {
@@ -1102,8 +1167,13 @@ impl Editor {
     }
 
     fn set_text(&self, id: u32, value: &str) {
+        let window = self.hwnd(id);
+        if window.is_null() {
+            return;
+        }
         unsafe {
-            SetWindowTextW(self.hwnd(id), wide(value).as_ptr());
+            SetWindowTextW(window, wide(value).as_ptr());
+            InvalidateRect(window, null(), 1);
         }
     }
 
@@ -1423,13 +1493,78 @@ impl Editor {
             EnableWindow(self.hwnd(FEED), i32::from(mode != SquirrelMode::Off));
         }
         self.sync_toy_catalog(app);
-        let caption = match days {
-            0..=2 => format!("Дни угощений {days} · тропинки на 3-й"),
-            3..=6 => format!("Дни угощений {days} · жёлудь на 7-й"),
-            7..=13 => format!("Дни угощений {days} · гнездо на 14-й"),
-            _ => format!("Дни угощений {days} · гнездо в ветках"),
+        self.set_text(SQUIRREL_STATUS, &format!("Дней с угощениями — {days}"));
+        let next = Reward::next_after(days).map_or_else(
+            || "Все подарки открыты".to_owned(),
+            |reward| format!("{} · день {}", reward.name(), reward.day()),
+        );
+        self.set_text(SQUIRREL_REWARD, &next);
+        let fireflies = Reward::Fireflies;
+        let unlocked = fireflies.unlocked(days);
+        let mode_button = MODE_FIRST + Garland::Fireflies.index() as u32;
+        let locked = format!("Светлячки · день {}", fireflies.day());
+        self.set_text(
+            mode_button,
+            if unlocked {
+                "Светлячки"
+            } else {
+                &locked
+            },
+        );
+        self.set_text(
+            REWARD_LIGHT,
+            if unlocked {
+                "Включить светлячки"
+            } else {
+                &locked
+            },
+        );
+        for id in [mode_button, REWARD_LIGHT] {
+            unsafe {
+                EnableWindow(self.hwnd(id), i32::from(unlocked));
+            }
+        }
+        self.sync_squirrel_pack(app);
+    }
+
+    pub(crate) fn sync_squirrel_pack(&self, app: &App) {
+        let (detail, primary, primary_enabled, file_enabled) = match app.squirrel_pack_status() {
+            SquirrelPackStatus::Available => ("399 МиБ".to_owned(), "Скачать пак", true, true),
+            SquirrelPackStatus::Transferring(percent) => {
+                let detail = if percent == 100 {
+                    "Проверка…".to_owned()
+                } else {
+                    format!("{percent}%")
+                };
+                (detail, "Установка…", false, false)
+            }
+            SquirrelPackStatus::Installed {
+                compatible,
+                playable,
+            } => (
+                if compatible {
+                    "Установлен"
+                } else {
+                    "Для классической ели"
+                }
+                .to_owned(),
+                "Показать визит",
+                playable,
+                true,
+            ),
         };
-        self.set_text(SQUIRREL_STATUS, &caption);
+        self.set_text(
+            PACK_STATUS,
+            &format!("{} · {detail}", crate::long_visits::NAME),
+        );
+        self.set_text(PACK_PRIMARY, primary);
+        unsafe {
+            EnableWindow(self.hwnd(PACK_PRIMARY), i32::from(primary_enabled));
+            EnableWindow(self.hwnd(PACK_FILE), i32::from(file_enabled));
+            InvalidateRect(self.hwnd(PACK_PRIMARY), null(), 1);
+            InvalidateRect(self.hwnd(PACK_FILE), null(), 1);
+            InvalidateRect(self.hwnd(PACK_STATUS), null(), 1);
+        }
     }
 
     fn sync_strands(&mut self, design: &Design) {
@@ -1481,12 +1616,7 @@ impl Editor {
             STRAND_MODE,
             strand
                 .and_then(|strand| strand.mode)
-                .and_then(|mode| {
-                    Garland::ALL
-                        .iter()
-                        .position(|(candidate, _)| *candidate == mode)
-                })
-                .map_or(0, |i| i + 1),
+                .map_or(0, |mode| mode.index() + 1),
         );
         self.set_text(
             STRAND_ADD,
@@ -1559,7 +1689,7 @@ impl Editor {
         }
     }
 
-    fn sync_office(&self, app: &App) {
+    fn sync_office(&mut self, app: &App) {
         set_checked(self.hwnd(ENABLE), app.settings.reminders_enabled);
         set_checked(self.hwnd(FULL), app.settings.fullscreen);
         set_checked(self.hwnd(SOUND), app.settings.sound);
@@ -1570,49 +1700,101 @@ impl Editor {
         for (index, enabled) in app.settings.weekdays.iter().copied().enumerate() {
             set_checked(self.hwnd(DAY + index as u32), enabled);
         }
-        for (index, reminder) in app.settings.reminders.iter().enumerate() {
-            self.set_text(
-                TIME + index as u32,
-                &format!("{:02}:{:02}", reminder.hour, reminder.minute),
-            );
-            self.set_text(LABEL + index as u32, &reminder.label);
+        self.reminders.clone_from(&app.settings.reminders);
+        self.active_reminder = (!self.reminders.is_empty()).then_some(0);
+        self.sync_reminders();
+    }
+
+    fn sync_reminders(&self) {
+        let list = self.hwnd(REMINDER_LIST);
+        unsafe {
+            SendMessageW(list, LB_RESETCONTENT, 0, 0);
+            for reminder in &self.reminders {
+                let label = if reminder.label.is_empty() {
+                    "Новое напоминание"
+                } else {
+                    &reminder.label
+                };
+                let row = wide(&format!("{}     {label}", reminder.time()));
+                SendMessageW(list, LB_ADDSTRING, 0, row.as_ptr() as LPARAM);
+            }
+            if let Some(index) = self.active_reminder {
+                SendMessageW(list, LB_SETCURSEL, index, 0);
+            }
+        }
+        let selected = self
+            .active_reminder
+            .and_then(|index| self.reminders.get(index));
+        self.set_text(TIME, &selected.map(Reminder::time).unwrap_or_default());
+        self.set_text(
+            LABEL,
+            selected.map_or("", |reminder| reminder.label.as_str()),
+        );
+        set_checked(
+            self.hwnd(REMINDER_LUNCH),
+            selected.is_some_and(|reminder| reminder.lunch),
+        );
+        for id in [TIME, LABEL, REMINDER_LUNCH, REMINDER_REMOVE, TEST_REMINDER] {
+            unsafe {
+                EnableWindow(self.hwnd(id), i32::from(selected.is_some()));
+            }
         }
     }
 
-    fn save_office(&self, app: &mut App) -> bool {
-        let mut configured = app.settings.reminders.clone();
-        for (index, reminder) in configured.iter_mut().enumerate() {
-            let time = control_text(self.hwnd(TIME + index as u32));
-            let split = time.trim().split_once(':').and_then(|(hour, min)| {
-                let hour = hour.parse::<u32>().ok()?;
-                let min = min.parse::<u32>().ok()?;
-                (hour < 24 && min < 60).then_some((hour, min))
-            });
-            let Some((hour, minute)) = split else {
-                self.status("Укажите время от 00:00 до 23:59.");
-                unsafe {
-                    SetFocus(self.hwnd(TIME + index as u32));
-                }
+    fn read_reminder(&self) -> Option<Reminder> {
+        let time = control_text(self.hwnd(TIME));
+        let parsed = time.trim().split_once(':').and_then(|(hour, minute)| {
+            let hour = hour.parse::<u32>().ok()?;
+            let minute = minute.parse::<u32>().ok()?;
+            (hour < 24 && minute < 60).then_some((hour, minute))
+        });
+        let Some((hour, minute)) = parsed else {
+            self.status("Укажите время от 00:00 до 23:59.");
+            unsafe {
+                SetFocus(self.hwnd(TIME));
+            }
+            return None;
+        };
+        let label = control_text(self.hwnd(LABEL));
+        let label = label.trim();
+        if label.is_empty() {
+            self.status("Введите текст напоминания.");
+            unsafe {
+                SetFocus(self.hwnd(LABEL));
+            }
+            return None;
+        }
+        Some(Reminder {
+            hour,
+            minute,
+            label: label.to_owned(),
+            lunch: button_checked(self.hwnd(REMINDER_LUNCH)),
+        })
+    }
+
+    fn capture_reminder(&mut self) -> bool {
+        if let Some(index) = self.active_reminder {
+            let Some(reminder) = self.read_reminder() else {
                 return false;
             };
-            let label = control_text(self.hwnd(LABEL + index as u32));
-            let label = label.trim();
-            if label.is_empty() {
-                self.status("Введите подпись напоминания.");
-                unsafe {
-                    SetFocus(self.hwnd(LABEL + index as u32));
-                }
-                return false;
-            }
-            reminder.hour = hour;
-            reminder.minute = minute;
-            reminder.label = label.into();
+            self.reminders[index] = reminder;
         }
-        if configured.iter().enumerate().any(|(index, event)| {
-            configured[..index]
-                .iter()
-                .any(|other| (event.hour, event.minute) == (other.hour, other.minute))
-        }) {
+        true
+    }
+
+    fn save_office(&mut self, app: &mut App) -> bool {
+        if !self.capture_reminder() {
+            return false;
+        }
+        let selected = self
+            .active_reminder
+            .map(|index| self.reminders[index].clone());
+        let mut configured = self.reminders.clone();
+        configured.sort_by_key(|event| (event.hour, event.minute));
+        if configured
+            .windows(2)
+            .any(|event| (event[0].hour, event[0].minute) == (event[1].hour, event[1].minute))
+        {
             self.status("Укажите разное время для каждого напоминания.");
             return false;
         }
@@ -1624,6 +1806,7 @@ impl Editor {
             self.status(&format!("Ошибка автозапуска. {error}"));
             return false;
         }
+        let previous = app.settings.clone();
         app.settings.reminders = configured;
         for (index, enabled) in app.settings.weekdays.iter_mut().enumerate() {
             *enabled = button_checked(self.hwnd(DAY + index as u32));
@@ -1633,7 +1816,15 @@ impl Editor {
         app.settings.sound = button_checked(self.hwnd(SOUND));
         app.settings.reminder_screen = self.reminder_screen();
         let saved = app.save();
-        app.settings_changed();
+        if saved {
+            self.reminders.clone_from(&app.settings.reminders);
+            self.active_reminder = selected
+                .and_then(|selected| self.reminders.iter().position(|event| *event == selected));
+            self.sync_reminders();
+            app.settings_changed();
+        } else {
+            app.settings = previous;
+        }
         self.status(
             app.settings_error
                 .as_deref()
@@ -1708,11 +1899,13 @@ impl Editor {
         }
         let rect = self.tree_bounds(app);
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-        let mut base = app.assets.compose(
+        self.reward_phase = app.reward_phase();
+        let mut base = app.assets.compose_animated(
             width as u32,
             height as u32,
             app.settings.theme,
             app.settings.design(),
+            self.reward_phase,
         );
         app.decorate(&mut base, Local::now());
         if self
@@ -1721,7 +1914,7 @@ impl Editor {
             .is_none_or(|surface| surface.width != width || surface.height != height)
         {
             self.preview = Surface::new(width, height).ok();
-            self.preview_frame = Some(base.clone());
+            self.preview_frame = Some(base.image.clone());
         }
         self.preview_base = Some(base);
         self.render_preview(app);
@@ -1739,6 +1932,19 @@ impl Editor {
             self.preview_started = None;
             self.motion_caption();
         }
+        let reward_phase = app.reward_phase();
+        if self.reward_phase != reward_phase && self.preview.is_some() {
+            let mut base = app.assets.compose_animated(
+                (tree.right - tree.left) as u32,
+                (tree.bottom - tree.top) as u32,
+                app.settings.theme,
+                app.settings.design(),
+                reward_phase,
+            );
+            app.decorate(&mut base, Local::now());
+            self.preview_base = Some(base);
+            self.reward_phase = reward_phase;
+        }
         let (Some(base), Some(frame), Some(surface)) = (
             &self.preview_base,
             &mut self.preview_frame,
@@ -1746,10 +1952,11 @@ impl Editor {
         ) else {
             return;
         };
-        frame.as_mut().copy_from_slice(base.as_raw());
+        frame.as_mut().copy_from_slice(base.image.as_raw());
         let design = app.settings.design();
         art::glow(
             frame,
+            base.ornament_mask.as_ref(),
             design,
             app.settings.theme,
             self.preview_started
@@ -1816,15 +2023,17 @@ impl Editor {
         let snow = app.settings.design().snow;
         let interval = unsafe {
             (self.has_preview()
-                && (self.preview_started.is_some() || snow)
+                && (self.preview_started.is_some() || snow || app.settings.design().rewards_move())
                 && IsIconic(self.window) == 0
                 && IsWindowVisible(self.window) != 0)
                 .then(|| {
                     if snow {
                         let rect = self.tree_bounds(app);
                         crate::snow::frame_interval(rect.bottom - rect.top)
-                    } else {
+                    } else if self.preview_started.is_some() {
                         45
+                    } else {
+                        art::REWARD_FRAME_MS
                     }
                 })
         };
@@ -2029,9 +2238,12 @@ impl Editor {
         let toy = id
             .checked_sub(TOY_FIRST)
             .and_then(|i| OrnamentKind::ALL.get(i as usize));
-        let mode = id
-            .checked_sub(MODE_FIRST)
-            .and_then(|i| Garland::ALL.get(i as usize));
+        let mode = if id == REWARD_LIGHT {
+            Some(&Garland::ALL[Garland::Fireflies.index()])
+        } else {
+            id.checked_sub(MODE_FIRST)
+                .and_then(|i| Garland::ALL.get(i as usize))
+        };
         let selected = match id {
             SHOW_QUICK => self.page == QUICK_PAGE,
             SHOW_DESIGN => self.page == DESIGN_PAGE,
@@ -2073,12 +2285,14 @@ impl Editor {
         } else {
             palette.ink
         };
-        let parent =
-            if look.is_some() || toy.is_some() || [SHOW_LOOKS, SHOW_TOYS, SAVE_SET].contains(&id) {
-                colors.shelf
-            } else {
-                colors.paper
-            };
+        let parent = if look.is_some()
+            || toy.is_some()
+            || [SHOW_LOOKS, SHOW_TOYS, SAVE_SET, REWARD_LIGHT].contains(&id)
+        {
+            colors.shelf
+        } else {
+            colors.paper
+        };
         let s = |v| scale(v, self.dpi);
         unsafe {
             let prior = SaveDC(item.hDC);
@@ -2135,28 +2349,64 @@ impl Editor {
             label.bottom -= s(4);
             self.draw_card_title(item.hDC, title, label, text);
         } else if let Some((kind, title)) = toy {
+            let locked = Reward::for_ornament(*kind)
+                .filter(|reward| !reward.unlocked(app.settings.squirrel_days.len()));
             let thumb = self.toy_thumbs[app.settings.theme.index()]
                 .get(kind.index())
                 .and_then(Option::as_ref);
             if let Some(thumb) = thumb {
-                thumb.paint(item.hDC, rect.left + (w - thumb.width) / 2, rect.top + s(4));
+                let top = if locked.is_some() { 1 } else { 4 };
+                thumb.paint(
+                    item.hDC,
+                    rect.left + (w - thumb.width) / 2,
+                    rect.top + s(top),
+                );
             }
-            let title = if *kind == OrnamentKind::Acorn && app.settings.squirrel_days.len() < 7 {
-                "С 7-го дня"
-            } else {
-                title
-            };
             label.top = rect.bottom - s(24);
-            let face = if kind.is_coastal() {
-                self.small_font
+            if let Some(reward) = locked {
+                label.top = rect.bottom - s(27);
+                label.bottom = rect.bottom - s(15);
+                self.draw_label(
+                    item.hDC,
+                    title,
+                    label,
+                    self.small_font,
+                    palette.muted,
+                    DT_CENTER,
+                );
+                label.top = label.bottom;
+                label.bottom = rect.bottom - s(2);
+                let day = format!("День {}", reward.day());
+                self.draw_label(
+                    item.hDC,
+                    &day,
+                    label,
+                    self.small_font,
+                    palette.muted,
+                    DT_CENTER,
+                );
             } else {
-                self.font
-            };
-            self.draw_label(item.hDC, title, label, face, text, DT_CENTER);
+                let face = if kind.is_coastal() {
+                    self.small_font
+                } else {
+                    self.font
+                };
+                self.draw_label(item.hDC, title, label, face, text, DT_CENTER);
+            }
         } else {
             if mode.is_some() {
                 label.left += s(10);
                 alignment = DT_LEFT;
+            }
+            if mode.is_some_and(|(mode, _)| *mode == Garland::Fireflies)
+                && let Some(thumb) = &self.firefly_thumb
+            {
+                thumb.paint(
+                    item.hDC,
+                    rect.left + s(5),
+                    (rect.top + rect.bottom - thumb.height) / 2,
+                );
+                label.left = rect.left + s(9) + thumb.width;
             }
             if id == CUSTOM_COLOR {
                 let [r, g, b] = app.settings.design().custom_light;
@@ -2221,9 +2471,9 @@ impl Editor {
 
     fn sync_toy_catalog(&self, app: &App) {
         let edit_toys = self.pane != STRAND_PANE;
-        let earned = app.settings.squirrel_days.len() >= 7;
+        let days = app.settings.squirrel_days.len();
         for (index, (kind, _)) in OrnamentKind::ALL.iter().enumerate() {
-            let enabled = edit_toys && (*kind != OrnamentKind::Acorn || earned);
+            let enabled = edit_toys && Reward::ornament_available(*kind, days);
             unsafe {
                 EnableWindow(self.hwnd(TOY_FIRST + index as u32), i32::from(enabled));
             }
@@ -2252,7 +2502,7 @@ impl Editor {
         else {
             return;
         };
-        if *kind == OrnamentKind::Acorn && app.settings.squirrel_days.len() < 7 {
+        if !Reward::ornament_available(*kind, app.settings.squirrel_days.len()) {
             return;
         }
         self.gallery_drag = Some(*kind);
@@ -2490,6 +2740,7 @@ impl Editor {
         self.refresh(app);
         self.redraw_tiles();
         self.sync_desktop(app);
+        self.sync_squirrel_pack(app);
         self.status(app.settings_error.as_deref().unwrap_or(""));
     }
 
@@ -2604,7 +2855,7 @@ impl Editor {
             .and_then(|index| OrnamentKind::ALL.get(index as usize))
         {
             if self.pane == STRAND_PANE
-                || kind == OrnamentKind::Acorn && app.settings.squirrel_days.len() < 7
+                || !Reward::ornament_available(kind, app.settings.squirrel_days.len())
             {
                 return true;
             }
@@ -2615,10 +2866,20 @@ impl Editor {
             self.changed(app);
             return true;
         }
-        if let Some(&(mode, _)) = id
-            .checked_sub(MODE_FIRST)
-            .and_then(|index| Garland::ALL.get(index as usize))
-        {
+        let mode = if id == REWARD_LIGHT {
+            Some(Garland::Fireflies)
+        } else {
+            id.checked_sub(MODE_FIRST)
+                .and_then(|index| Garland::ALL.get(index as usize))
+                .map(|&(mode, _)| mode)
+        };
+        if let Some(mode) = mode {
+            if mode == Garland::Fireflies
+                && !Reward::Fireflies.unlocked(app.settings.squirrel_days.len())
+            {
+                return true;
+            }
+            self.cancel_strand();
             self.save_undo(app);
             let design = app.settings.design_mut();
             design.mode = mode;
@@ -2626,6 +2887,14 @@ impl Editor {
             if mode == Garland::Steady {
                 self.preview_started = None;
                 self.motion_caption();
+            }
+            if mode == Garland::Fireflies {
+                self.preview_started = Some(Instant::now());
+                self.motion_caption();
+                if id == REWARD_LIGHT {
+                    self.pane = LIGHT_PANE;
+                    self.update_visibility();
+                }
             }
             self.sync_design(app);
             self.changed(app);
@@ -2673,7 +2942,10 @@ impl Editor {
                 self.sync_desktop(app);
                 return true;
             }
-            SHOW_LOOKS | SHOW_TOYS | TOY_CATEGORY => {
+            SHOW_LOOKS | SHOW_TOYS | TOY_CATEGORY | SHOW_REWARDS => {
+                if id == SHOW_REWARDS {
+                    self.select(TOY_CATEGORY, REWARD_CATEGORY);
+                }
                 self.gallery = if id == SHOW_LOOKS {
                     LOOKS_PAGE
                 } else {
@@ -2681,6 +2953,7 @@ impl Editor {
                         1 => GLASS_PAGE,
                         2 => TEXTURE_PAGE,
                         3 => COASTAL_PAGE,
+                        REWARD_CATEGORY => REWARD_PAGE,
                         _ => TOYS_PAGE,
                     }
                 };
@@ -2706,6 +2979,7 @@ impl Editor {
                 }
                 self.sync_toy_catalog(app);
                 self.sync_strands(app.settings.design());
+                self.sync_squirrel_pack(app);
                 self.update_visibility();
                 self.render_preview(app);
                 return true;
@@ -2743,6 +3017,22 @@ impl Editor {
                 {
                     return true;
                 }
+                let strand_mode = self
+                    .selected(STRAND_MODE)
+                    .checked_sub(1)
+                    .and_then(|index| Garland::ALL.get(index))
+                    .map(|&(mode, _)| mode);
+                if id == STRAND_MODE
+                    && strand_mode == Some(Garland::Fireflies)
+                    && !Reward::Fireflies.unlocked(app.settings.squirrel_days.len())
+                {
+                    self.sync_strands(app.settings.design());
+                    self.status(&format!(
+                        "Светлячки откроются на {}-й день угощений.",
+                        Reward::Fireflies.day()
+                    ));
+                    return true;
+                }
                 self.save_undo(app);
                 let strands = &mut app.settings.design_mut().strands;
                 match id {
@@ -2757,11 +3047,7 @@ impl Editor {
                             .map(|&(lights, _)| lights);
                     }
                     _ => {
-                        strands[self.strand_index].mode = self
-                            .selected(STRAND_MODE)
-                            .checked_sub(1)
-                            .and_then(|index| Garland::ALL.get(index))
-                            .map(|(mode, _)| *mode);
+                        strands[self.strand_index].mode = strand_mode;
                     }
                 }
                 self.sync_design(app);
@@ -2820,21 +3106,72 @@ impl Editor {
                 self.save_office(app);
                 return true;
             }
-            TEST_BREAK | TEST_LUNCH => {
-                let lunch = id == TEST_LUNCH;
-                let label = control_text(self.hwnd(LABEL + u32::from(lunch)));
-                let label = if label.trim().is_empty() {
-                    if lunch { "Обед" } else { "Перерыв" }
-                } else {
-                    label.trim()
-                };
-                app.preview_reminder(
-                    label,
-                    lunch,
-                    button_checked(self.hwnd(FULL)),
-                    button_checked(self.hwnd(SOUND)),
-                    &self.reminder_screen(),
-                );
+            REMINDER_LIST if event == LBN_SELCHANGE => {
+                let list = self.hwnd(REMINDER_LIST);
+                let raw = unsafe { SendMessageW(list, LB_GETCURSEL, 0, 0) };
+                let selected = usize::try_from(raw).ok();
+                if selected != self.active_reminder {
+                    if self.capture_reminder() {
+                        self.active_reminder = selected;
+                        self.sync_reminders();
+                        self.status("");
+                    } else if let Some(index) = self.active_reminder {
+                        unsafe {
+                            SendMessageW(list, LB_SETCURSEL, index, 0);
+                        }
+                    }
+                }
+                return true;
+            }
+            REMINDER_ADD => {
+                if self.capture_reminder() {
+                    let free = (540..1440).chain(0..540).find(|minute| {
+                        self.reminders
+                            .iter()
+                            .all(|reminder| reminder.hour * 60 + reminder.minute != *minute)
+                    });
+                    if let Some(minute) = free {
+                        self.reminders.push(Reminder {
+                            hour: minute / 60,
+                            minute: minute % 60,
+                            label: String::new(),
+                            lunch: false,
+                        });
+                        self.active_reminder = Some(self.reminders.len() - 1);
+                        self.sync_reminders();
+                        self.status("Введите текст и время нового напоминания.");
+                        unsafe {
+                            SetFocus(self.hwnd(LABEL));
+                        }
+                    } else {
+                        self.status("Все минуты суток уже заняты.");
+                    }
+                }
+                return true;
+            }
+            REMINDER_REMOVE => {
+                if let Some(index) = self.active_reminder {
+                    self.reminders.remove(index);
+                    self.active_reminder = self
+                        .reminders
+                        .len()
+                        .checked_sub(1)
+                        .map(|last| index.min(last));
+                    self.sync_reminders();
+                    self.status("");
+                }
+                return true;
+            }
+            TEST_REMINDER => {
+                if let Some(reminder) = self.read_reminder() {
+                    self.status("");
+                    app.preview_reminder(
+                        &reminder,
+                        button_checked(self.hwnd(FULL)),
+                        button_checked(self.hwnd(SOUND)),
+                        &self.reminder_screen(),
+                    );
+                }
                 return true;
             }
             UNDO => {
@@ -2951,6 +3288,22 @@ impl Editor {
                 let Some(&(kind, _)) = Topper::ALL.get(self.selected(TOPPER)) else {
                     return true;
                 };
+                if kind == Topper::PolarStar
+                    && !Reward::PolarStar.unlocked(app.settings.squirrel_days.len())
+                {
+                    self.select(
+                        TOPPER,
+                        Topper::ALL
+                            .iter()
+                            .position(|(topper, _)| *topper == app.settings.design().topper)
+                            .unwrap_or_default(),
+                    );
+                    self.status(&format!(
+                        "Полярная звезда откроется на {}-й день угощений.",
+                        Reward::PolarStar.day()
+                    ));
+                    return true;
+                }
                 self.save_undo(app);
                 app.settings.design_mut().topper = kind;
             }
@@ -3003,6 +3356,15 @@ impl Editor {
                 self.refresh(app);
                 return true;
             }
+            PACK_PRIMARY | PACK_FILE => {
+                if id == PACK_PRIMARY {
+                    app.download_or_preview_squirrel();
+                } else {
+                    app.choose_squirrel_pack(self.window);
+                }
+                self.sync_squirrel_pack(app);
+                return true;
+            }
             LIGHTS => {
                 let Some(&(lights, _)) = Lights::ALL.get(self.selected(LIGHTS)) else {
                     return true;
@@ -3051,7 +3413,7 @@ impl Editor {
 impl Drop for Editor {
     fn drop(&mut self) {
         unsafe {
-            SetWindowLongPtrW(self.window, GWLP_USERDATA, 0);
+            set_window_long_ptr(self.window, GWLP_USERDATA, 0);
             DestroyWindow(self.window);
             DeleteObject(self.font);
             DeleteObject(self.small_font);

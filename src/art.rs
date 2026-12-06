@@ -1,11 +1,17 @@
-use crate::model::{
-    Design, Garland, Lights, Ornament, OrnamentKind, Silhouette, Stand, Strand, Theme, Topper,
+use crate::{
+    long_visits,
+    model::{
+        Design, Garland, Lights, Ornament, OrnamentKind, Silhouette, Stand, Strand, Theme, Topper,
+    },
 };
-use image::{Pixel, Rgba, RgbaImage, imageops};
+use image::{GenericImageView, GrayImage, Pixel, Rgba, RgbaImage, imageops};
 use std::{
     cell::OnceCell,
     f32::consts::{PI, TAU},
+    sync::OnceLock,
 };
+mod reward_motion;
+pub use reward_motion::{FRAME_MS as REWARD_FRAME_MS, phase as reward_phase};
 
 pub type Color = [u8; 4];
 
@@ -15,19 +21,32 @@ pub struct PositionedSprite {
     pub y: i32,
 }
 
+pub struct TreeArt {
+    pub image: RgbaImage,
+    pub ornament_mask: Option<GrayImage>,
+    pub actor_mask: Option<GrayImage>,
+}
+
 pub struct Assets {
     classic: RgbaImage,
     retro: RgbaImage,
     ornaments: [RgbaImage; OrnamentKind::ALL.len()],
     trees: [OnceCell<RgbaImage>; 2],
     squirrels: [OnceCell<RgbaImage>; 4],
-    toppers: [OnceCell<RgbaImage>; Topper::ALL.len() - 1],
+    toppers: [OnceCell<RgbaImage>; Topper::ALL.len() - 2],
     stands: [OnceCell<RgbaImage>; 3],
 }
 
 fn load_png(bytes: &[u8]) -> image::ImageResult<RgbaImage> {
     image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
         .map(|image| image.into_rgba8())
+}
+
+pub fn firefly_sprite() -> &'static RgbaImage {
+    static SPRITE: OnceLock<RgbaImage> = OnceLock::new();
+    SPRITE.get_or_init(|| {
+        load_png(include_bytes!("../assets/squirrel/firefly.png")).expect("embedded firefly")
+    })
 }
 
 impl Assets {
@@ -47,7 +66,7 @@ impl Assets {
             load(include_bytes!("../assets/ornaments/painted.png"))?,
             load(include_bytes!("../assets/ornaments/cosmonaut.png"))?,
             load(include_bytes!("../assets/ornaments/bird.png"))?,
-            acorn_sprite(),
+            load(include_bytes!("../assets/ornaments/squirrel-acorn.png"))?,
             load(include_bytes!("../assets/ornaments/velvet-bow.png"))?,
             load(include_bytes!("../assets/ornaments/milk-glass.png"))?,
             load(include_bytes!("../assets/ornaments/copper-cone.png"))?,
@@ -71,6 +90,12 @@ impl Assets {
             load(include_bytes!("../assets/ornaments/felt-mitten.png"))?,
             load(include_bytes!("../assets/ornaments/pearl-drop.png"))?,
             load(include_bytes!("../assets/ornaments/berry-sprig.png"))?,
+            load(include_bytes!(
+                "../assets/ornaments/squirrel-forest-lantern.png"
+            ))?,
+            load(include_bytes!(
+                "../assets/ornaments/squirrel-snow-globe.png"
+            ))?,
         ];
         for ((kind, _), sprite) in OrnamentKind::ALL.into_iter().zip(&mut ornaments) {
             for pixel in sprite.pixels_mut() {
@@ -193,7 +218,43 @@ impl Assets {
         out
     }
 
-    pub fn compose(&self, width: u32, height: u32, theme: Theme, design: &Design) -> RgbaImage {
+    pub fn compose(&self, width: u32, height: u32, theme: Theme, design: &Design) -> TreeArt {
+        self.compose_animated(width, height, theme, design, None)
+    }
+
+    pub fn compose_animated(
+        &self,
+        width: u32,
+        height: u32,
+        theme: Theme,
+        design: &Design,
+        motion: Option<usize>,
+    ) -> TreeArt {
+        self.compose_tree(width, height, theme, design, None, motion)
+    }
+
+    pub fn compose_visit(
+        &self,
+        width: u32,
+        height: u32,
+        design: &Design,
+        patch: Option<long_visits::Patch>,
+        fade: u8,
+        motion: Option<usize>,
+    ) -> TreeArt {
+        let decoded = patch.map(|patch| (patch, fade));
+        self.compose_tree(width, height, Theme::Classic, design, decoded, motion)
+    }
+
+    fn compose_tree(
+        &self,
+        width: u32,
+        height: u32,
+        theme: Theme,
+        design: &Design,
+        visit: Option<(long_visits::Patch, u8)>,
+        motion: Option<usize>,
+    ) -> TreeArt {
         let mut scene = RgbaImage::new(width, height);
         let retro = theme == Theme::Retro;
         let original = design.silhouette == Silhouette::Spruce;
@@ -237,14 +298,7 @@ impl Assets {
         let mut tree = imageops::resize(sprite, tree_width, tree_height, filter);
         if design.dim_needles {
             for pixel in tree.pixels_mut() {
-                let [r, g, b, a] = pixel.0;
-                let light = (u32::from(r) * 54 + u32::from(g) * 180 + u32::from(b) * 22) / 256;
-                *pixel = Rgba([
-                    ((u32::from(r) * 57 + light * 13) / 100) as u8,
-                    ((u32::from(g) * 62 + light * 16) / 100) as u8,
-                    ((u32::from(b) * 67 + light * 16) / 100) as u8,
-                    a,
-                ]);
+                *pixel = dim_needles(*pixel);
             }
         }
         let tree_x = (width - tree_width) / 2;
@@ -257,6 +311,8 @@ impl Assets {
             }
         }
         imageops::replace(&mut scene, &tree, i64::from(tree_x), i64::from(tree_y));
+        let visit_mask = visit
+            .map(|(patch, fade)| blend_visit_crown(&mut scene, patch, fade, design.dim_needles));
         if custom_stand {
             self.paint_stand(&mut scene, design.stand, retro);
         } else if !original {
@@ -265,15 +321,89 @@ impl Assets {
         if design.presents {
             paint_presents(&mut scene);
         }
+        // Keep exact ornament coverage for the garland passes. Transparent holes
+        // remain open, while even partially transparent ornament pixels block the lights.
+        let ornament_mask = (!design.ornaments.is_empty()).then(|| {
+            let mut foreground = RgbaImage::new(width, height);
+            for item in &design.ornaments {
+                let detailed_sprite = item.kind.uses_bitmap_in_retro();
+                if retro && !detailed_sprite {
+                    ornament(&mut foreground, item, true);
+                } else {
+                    let center = (item.x * width as f32, item.y * height as f32);
+                    let side = (height as f32 * 0.068 * f32::from(item.size) / 100.0).max(4.0);
+                    let side = side * if detailed_sprite { 1.24 } else { 1.0 };
+                    if let Some(frame) =
+                        motion.and_then(|phase| reward_motion::ornament(item.kind, phase))
+                    {
+                        paint_ornament(&mut foreground, &*frame, center, side, item.angle, retro);
+                    } else {
+                        paint_ornament(
+                            &mut foreground,
+                            &self.ornaments[item.kind.index()],
+                            center,
+                            side,
+                            item.angle,
+                            retro,
+                        );
+                    }
+                }
+                if item.behind && item.y > 0.20 {
+                    // Restore a small irregular fringe of the source needles above the ornament.
+                    let (x, y) = (item.x * width as f32, item.y * height as f32);
+                    let radius = (height as f32 * 0.034 * f32::from(item.size) / 100.0).max(2.0);
+                    let fringe = ((item.y * 21.0).sin() * 0.25 + 0.33) * radius;
+                    region(
+                        &mut foreground,
+                        (x - radius, y - radius, x + radius, y - fringe),
+                        |px, py| {
+                            let point = ((px - x) * 2.1).sin() * radius * 0.16;
+                            if py > y - fringe + point || py < tree_y as f32 {
+                                return None;
+                            }
+                            let original = if visit_mask.is_some() {
+                                scene.get_pixel_checked(px as u32, py as u32)?
+                            } else {
+                                tree.get_pixel_checked(
+                                    (px as u32).checked_sub(tree_x)?,
+                                    (py as u32).checked_sub(tree_y)?,
+                                )?
+                            };
+                            (original[3] > 120 && original[1] > 42).then_some(original.0)
+                        },
+                    );
+                }
+            }
+            let mask =
+                GrayImage::from_fn(width, height, |x, y| image::Luma([foreground[(x, y)][3]]));
+            if let Some(visit_mask) = &visit_mask {
+                for (pixel, actor) in foreground.pixels_mut().zip(visit_mask.pixels()) {
+                    pixel[3] = scale_alpha(pixel[3], 255 - actor[0]);
+                }
+            }
+            imageops::overlay(&mut scene, &foreground, 0, 0);
+            mask
+        });
+        let ornament_mask = match (ornament_mask, visit_mask.as_ref()) {
+            (Some(mut ornaments), Some(actor)) => {
+                for (coverage, body) in ornaments.pixels_mut().zip(actor.pixels()) {
+                    coverage[0] = coverage[0].max(body[0]);
+                }
+                Some(ornaments)
+            }
+            (ornaments, actor) => ornaments.or_else(|| actor.cloned()),
+        };
         if design.brightness > 0 {
+            let mut canvas = GarlandCanvas {
+                image: &mut scene,
+                ornament_mask: ornament_mask.as_ref(),
+            };
             let mut wire = |a: [f32; 2], b: [f32; 2]| {
-                line(
-                    &mut scene,
+                line_points(
                     (a[0] * width as f32, a[1] * height as f32),
                     (b[0] * width as f32, b[1] * height as f32),
-                    0.75,
-                    [99, 82, 49, 175],
-                )
+                    |point| canvas.circle(point, 0.375, [99, 82, 49, 175]),
+                );
             };
             if design.strands.is_empty() {
                 for row in DEFAULT_ROWS {
@@ -291,48 +421,21 @@ impl Assets {
                 }
             }
         }
-        for item in &design.ornaments {
-            let detailed_sprite = item.kind.uses_bitmap_in_retro();
-            if retro && !detailed_sprite {
-                ornament(&mut scene, item, true);
-            } else {
-                let center = (item.x * width as f32, item.y * height as f32);
-                let side = (height as f32 * 0.068 * f32::from(item.size) / 100.0).max(4.0);
-                paint_ornament(
-                    &mut scene,
-                    &self.ornaments[item.kind.index()],
-                    center,
-                    side * if detailed_sprite { 1.24 } else { 1.0 },
-                    item.angle,
-                    retro,
-                );
-            }
-            if item.behind && item.y > 0.20 {
-                // Restore a small irregular fringe of the source needles above the ornament.
-                let (x, y) = (item.x * width as f32, item.y * height as f32);
-                let radius = (height as f32 * 0.034 * f32::from(item.size) / 100.0).max(2.0);
-                let fringe = ((item.y * 21.0).sin() * 0.25 + 0.33) * radius;
-                region(
-                    &mut scene,
-                    (x - radius, y - radius, x + radius, y - fringe),
-                    |px, py| {
-                        let point = ((px - x) * 2.1).sin() * radius * 0.16;
-                        if py > y - fringe + point || py < tree_y as f32 {
-                            return None;
-                        }
-                        let original = tree.get_pixel_checked(
-                            (px as u32).checked_sub(tree_x)?,
-                            (py as u32).checked_sub(tree_y)?,
-                        )?;
-                        (original[3] > 120 && original[1] > 42).then_some(original.0)
-                    },
-                );
-            }
-        }
         let [x, y] = design.topper_center();
         let center = (width as f32 * x, height as f32 * y);
-        self.paint_topper(&mut scene, center, design.topper, retro);
-        scene
+        self.paint_topper(
+            &mut scene,
+            center,
+            design.topper,
+            retro,
+            visit_mask.as_ref(),
+            motion,
+        );
+        TreeArt {
+            image: scene,
+            ornament_mask,
+            actor_mask: visit_mask,
+        }
     }
 
     fn paint_stand(&self, image: &mut RgbaImage, stand: Stand, retro: bool) {
@@ -360,9 +463,17 @@ impl Assets {
         imageops::overlay(image, &stand, x, y);
     }
 
-    fn paint_topper(&self, image: &mut RgbaImage, (x, y): (f32, f32), topper: Topper, retro: bool) {
+    fn paint_topper(
+        &self,
+        image: &mut RgbaImage,
+        (x, y): (f32, f32),
+        topper: Topper,
+        retro: bool,
+        actor_mask: Option<&GrayImage>,
+        motion: Option<usize>,
+    ) {
         let (slot, png): (usize, &[u8]) = match topper {
-            Topper::Star => (0, include_bytes!("../assets/toppers/star.png")),
+            Topper::Star | Topper::PolarStar => (0, include_bytes!("../assets/toppers/star.png")),
             Topper::Snowflake => (1, include_bytes!("../assets/toppers/snowflake.png")),
             Topper::Finial => (2, include_bytes!("../assets/toppers/finial.png")),
             Topper::Bow => (3, include_bytes!("../assets/toppers/bow.png")),
@@ -378,23 +489,123 @@ impl Assets {
             0.114
         };
         let side = (image.height() as f32 * ratio).round().max(1.0) as u32;
-        let mut tile = if retro && side > 16 {
-            let pixels = imageops::resize(sprite, 16, 16, imageops::FilterType::Triangle);
-            imageops::resize(&pixels, side, side, imageops::FilterType::Nearest)
+        let edge = if retro { side.min(16) } else { side };
+        let mut tile = if let (Topper::PolarStar, Some(phase)) = (topper, motion) {
+            let frame = reward_motion::frame(reward_motion::Clip::PolarStar, phase);
+            imageops::resize(&*frame, edge, edge, imageops::FilterType::Triangle)
         } else {
-            imageops::resize(sprite, side, side, imageops::FilterType::Triangle)
+            imageops::resize(sprite, edge, edge, imageops::FilterType::Triangle)
         };
+        if edge != side {
+            tile = imageops::resize(&tile, side, side, imageops::FilterType::Nearest);
+        }
         if topper == Topper::GasSign {
             paint_gas_symbol(&mut tile);
         }
         let half = side as f32 / 2.0;
-        imageops::overlay(
-            image,
-            &tile,
-            (x - half).round() as i64,
-            (y - half).round() as i64,
-        );
+        let left = (x - half).round() as i64;
+        let top = (y - half).round() as i64;
+        if let Some(mask) = actor_mask {
+            for (x, y, pixel) in tile.enumerate_pixels_mut() {
+                if let Some(coverage) = mask
+                    .get_pixel_checked((left + i64::from(x)) as u32, (top + i64::from(y)) as u32)
+                {
+                    pixel[3] = scale_alpha(pixel[3], 255 - coverage[0]);
+                }
+            }
+        }
+        imageops::overlay(image, &tile, left, top);
     }
+}
+
+fn dim_needles(pixel: Rgba<u8>) -> Rgba<u8> {
+    let [r, g, b, a] = pixel.0;
+    let light = (u32::from(r) * 54 + u32::from(g) * 180 + u32::from(b) * 22) / 256;
+    Rgba([
+        ((u32::from(r) * 57 + light * 13) / 100) as u8,
+        ((u32::from(g) * 62 + light * 16) / 100) as u8,
+        ((u32::from(b) * 67 + light * 16) / 100) as u8,
+        a,
+    ])
+}
+
+fn scale_alpha(value: u8, weight: u8) -> u8 {
+    ((u16::from(value) * u16::from(weight) + 127) / 255) as u8
+}
+
+fn crossfade_pixel(base: Rgba<u8>, video: Rgba<u8>, weight: u8) -> Rgba<u8> {
+    if weight == 255 {
+        return video;
+    }
+    if weight == 0 {
+        return base;
+    }
+    let base_weight = u32::from(base[3]) * u32::from(255 - weight);
+    let video_weight = u32::from(video[3]) * u32::from(weight);
+    let alpha = base_weight + video_weight;
+    if alpha == 0 {
+        return Rgba([0; 4]);
+    }
+    let mix = |i| {
+        ((u32::from(base[i]) * base_weight + u32::from(video[i]) * video_weight + alpha / 2)
+            / alpha) as u8
+    };
+    Rgba([mix(0), mix(1), mix(2), ((alpha + 127) / 255) as u8])
+}
+
+fn blend_visit_crown(
+    scene: &mut RgbaImage,
+    patch: long_visits::Patch,
+    fade: u8,
+    dim: bool,
+) -> GrayImage {
+    let (width, height) = scene.dimensions();
+    let (x, y) = patch.origin;
+    let (left, top, right, bottom) = (
+        scale_patch_edge(x, width, long_visits::PATCH_CANVAS_WIDTH),
+        scale_patch_edge(y, height, long_visits::PATCH_CANVAS_HEIGHT),
+        scale_patch_edge(
+            x + patch.tree.width(),
+            width,
+            long_visits::PATCH_CANVAS_WIDTH,
+        ),
+        scale_patch_edge(
+            y + patch.tree.height(),
+            height,
+            long_visits::PATCH_CANVAS_HEIGHT,
+        ),
+    );
+    let (patch_w, patch_h) = (right - left, bottom - top);
+    let mut cover = GrayImage::new(width, height);
+    if patch_w == 0 || patch_h == 0 {
+        return cover;
+    }
+    let filter = imageops::FilterType::Triangle;
+    let tree = imageops::resize(&patch.tree, patch_w, patch_h, filter);
+    let mask = imageops::resize(&patch.mask, patch_w, patch_h, filter);
+    let blend = imageops::resize(&patch.blend, patch_w, patch_h, filter);
+    for ((x, y, video), (coverage, blend_weight)) in tree
+        .enumerate_pixels()
+        .zip(mask.pixels().zip(blend.pixels()))
+    {
+        let weight = scale_alpha(blend_weight[0], fade);
+        if weight == 0 {
+            continue;
+        }
+        let at = (left + x, top + y);
+        let video = if dim {
+            crossfade_pixel(dim_needles(*video), *video, coverage[0])
+        } else {
+            *video
+        };
+        cover[at][0] = scale_alpha(coverage[0], fade);
+        scene[at] = crossfade_pixel(scene[at], video, weight);
+    }
+    cover
+}
+
+fn scale_patch_edge(edge: u32, length: u32, source: u32) -> u32 {
+    (edge * length + source / 2) / source
 }
 
 pub fn squirrel_bubble(
@@ -520,39 +731,9 @@ pub fn squirrel_bubble(
     image
 }
 
-pub fn squirrel_nest(image: &mut RgbaImage, silhouette: Silhouette) {
-    let h = image.height() as f32;
-    let w = image.width() as f32;
-    let x = w * (0.5 + 0.11 * silhouette.branch_width());
-    let y = h * 0.48;
-    let r = h * 0.037;
-    region(
-        image,
-        (x - r, y - r * 0.30, x + r, y + r * 0.5),
-        |px, py| {
-            let (u, v) = ((px - x) / r, (py - y) / r);
-            if u * u + (v * 2.1).powi(2) > 1.0 {
-                return None;
-            }
-            let twigs = (u * 17.0 + v * 43.0).sin().abs() * 0.26 + 0.68;
-            let shade = if v < 0.0 && u.abs() < 0.78 {
-                0.64
-            } else {
-                twigs
-            };
-            Some([
-                (158.0 * shade) as u8,
-                (106.0 * shade) as u8,
-                (61.0 * shade) as u8,
-                255,
-            ])
-        },
-    );
-}
-
 fn paint_ornament(
     image: &mut RgbaImage,
-    sprite: &RgbaImage,
+    sprite: &impl GenericImageView<Pixel = Rgba<u8>>,
     (x, y): (f32, f32),
     side: f32,
     angle: f32,
@@ -582,68 +763,6 @@ fn paint_ornament(
                 .map(|pixel| pixel.0)
         },
     );
-}
-
-fn acorn_sprite() -> RgbaImage {
-    let mut sprite = RgbaImage::new(104, 104);
-    region(&mut sprite, (13.0, 16.0, 91.0, 101.0), |x, y| {
-        let u = (x - 52.0) / 52.0;
-        let v = (y - 52.0) / 52.0;
-        let cup_bottom = -0.045 - u * u * 0.27;
-        let cup = (u / 0.64).powi(2) + ((v + 0.24) / 0.40).powi(2) < 1.0 && v <= cup_bottom;
-        let taper = 0.49 * (1.0 - (v / 0.86).powi(2)).max(0.0).sqrt() * (1.0 - v.max(0.0) * 0.62);
-        if cup {
-            let scales = ((u * 27.0 + v * 13.0).sin() * (v * 31.0).sin()).abs();
-            let rim = if v > cup_bottom - 0.055 { 0.69 } else { 1.0 };
-            let light = (0.77 + scales * 0.23 - u * 0.26) * rim;
-            return Some([
-                (145.0 * light) as u8,
-                (98.0 * light) as u8,
-                (53.0 * light) as u8,
-                255,
-            ]);
-        }
-        if !(-0.29..=0.81).contains(&v) || u.abs() > taper {
-            return None;
-        }
-        let sheen = (1.0 - ((u + 0.21) * 5.6).abs()).max(0.0) * (1.0 - (v - 0.08).abs());
-        let light = 0.87 - (u + 0.10) * 0.40 + sheen * 0.38 - v.max(0.0) * 0.23;
-        Some([
-            (218.0 * light) as u8,
-            (138.0 * light) as u8,
-            (58.0 * light) as u8,
-            255,
-        ])
-    });
-    line(
-        &mut sprite,
-        (50.0, 24.0),
-        (58.0, 14.0),
-        3.8,
-        [105, 67, 37, 255],
-    );
-    line(
-        &mut sprite,
-        (58.0, 14.0),
-        (53.0, 4.0),
-        1.8,
-        [245, 192, 98, 248],
-    );
-    line(
-        &mut sprite,
-        (53.0, 4.0),
-        (46.0, 9.0),
-        1.8,
-        [223, 167, 77, 248],
-    );
-    line(
-        &mut sprite,
-        (46.0, 9.0),
-        (52.0, 15.0),
-        1.8,
-        [223, 167, 77, 248],
-    );
-    sprite
 }
 
 fn paint_gas_symbol(image: &mut RgbaImage) {
@@ -722,22 +841,34 @@ fn circle(image: &mut RgbaImage, center: (f32, f32), radius: f32, color: Color) 
     region(
         image,
         (x - radius, y - radius, x + radius, y + radius),
-        |px, py| {
-            let (dx, dy) = (px - x, py - y);
-            let distance = (dx * dx + dy * dy).sqrt();
-            let alpha = ((radius - distance + 0.5).clamp(0.0, 1.0) * color[3] as f32) as u8;
-            (alpha > 0).then_some([color[0], color[1], color[2], alpha])
-        },
+        circle_shade(center, radius, color),
     );
 }
 
+fn circle_shade(
+    (x, y): (f32, f32),
+    radius: f32,
+    color: Color,
+) -> impl FnMut(f32, f32) -> Option<Color> {
+    move |px, py| {
+        let (dx, dy) = (px - x, py - y);
+        let distance = (dx * dx + dy * dy).sqrt();
+        let alpha = ((radius - distance + 0.5).clamp(0.0, 1.0) * color[3] as f32) as u8;
+        (alpha > 0).then_some([color[0], color[1], color[2], alpha])
+    }
+}
+
 fn line(image: &mut RgbaImage, a: (f32, f32), b: (f32, f32), width: f32, color: Color) {
+    line_points(a, b, |point| circle(image, point, width / 2.0, color));
+}
+
+fn line_points(a: (f32, f32), b: (f32, f32), mut paint: impl FnMut((f32, f32))) {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let length = dx.hypot(dy);
     let steps = length.ceil().max(1.0) as u32;
     for i in 0..=steps {
         let t = i as f32 / steps as f32;
-        circle(image, (a.0 + dx * t, a.1 + dy * t), width / 2.0, color);
+        paint((a.0 + dx * t, a.1 + dy * t));
     }
 }
 
@@ -991,8 +1122,62 @@ fn custom_lamps_follow_distance_across_segments_and_keep_both_ends() {
     }
 }
 
+#[test]
+fn garland_leaves_the_ornament_in_front_in_both_themes() {
+    let assets = Assets::load().expect("embedded assets");
+    let design = Design {
+        ornaments: vec![Ornament::new(OrnamentKind::Ruby, 0.5, 0.5)],
+        strands: vec![Strand {
+            points: vec![[0.5, 0.5], [0.75, 0.5]],
+            density: 2,
+            ..Strand::default()
+        }],
+        brightness: 100,
+        glow: 100,
+        ..Design::default()
+    };
+
+    for theme in [Theme::Classic, Theme::Retro] {
+        let base = assets.compose(200, 200, theme, &design);
+        let without_wire = assets.compose(
+            200,
+            200,
+            theme,
+            &Design {
+                brightness: 0,
+                ..design.clone()
+            },
+        );
+        let mask = base.ornament_mask.as_ref().expect("ornament coverage");
+        let mut lit = base.image.clone();
+        glow(&mut lit, Some(mask), &design, theme, None, 0, false);
+
+        assert!(mask[(100, 100)][0] > 0);
+        for (x, y, coverage) in mask.enumerate_pixels() {
+            if coverage[0] > 0 {
+                assert_eq!(
+                    lit[(x, y)],
+                    without_wire.image[(x, y)],
+                    "{theme:?} at {x},{y}"
+                );
+            }
+        }
+        assert_ne!(
+            base.image[(125, 100)],
+            without_wire.image[(125, 100)],
+            "{theme:?}"
+        );
+        assert_ne!(lit[(150, 100)], base.image[(150, 100)], "{theme:?}");
+        if theme == Theme::Classic {
+            // Outside the second bulb's core, its halo is visible too.
+            assert_ne!(lit[(154, 100)], base.image[(154, 100)]);
+        }
+    }
+}
+
 pub fn glow(
     image: &mut RgbaImage,
+    ornament_mask: Option<&GrayImage>,
     design: &Design,
     theme: Theme,
     time: Option<f32>,
@@ -1001,6 +1186,24 @@ pub fn glow(
 ) {
     let (width, height) = (image.width() as f32, image.height() as f32);
     let retro = theme == Theme::Retro;
+    let resized_mask;
+    let ornament_mask = if let Some(mask) = ornament_mask
+        && mask.dimensions() != image.dimensions()
+    {
+        let filter = if retro {
+            imageops::FilterType::Nearest
+        } else {
+            imageops::FilterType::Triangle
+        };
+        resized_mask = imageops::resize(mask, image.width(), image.height(), filter);
+        Some(&resized_mask)
+    } else {
+        ornament_mask
+    };
+    let mut canvas = GarlandCanvas {
+        image,
+        ornament_mask,
+    };
     let level = (design.brightness as f32 / 100.0 * if highlight { 1.35 } else { 1.0 }).min(1.0);
     let radius = (height * 0.014).max(1.6);
     let halo = f32::from(design.glow) / 100.0;
@@ -1038,24 +1241,25 @@ pub fn glow(
                     })
                 }
             };
-            let pulse = if let Some(time) = time
-                && !highlight
-            {
-                let wave = |phase: f32| 0.5 + phase.sin() * 0.5;
-                match mode {
-                    Garland::Steady => 1.0,
-                    Garland::Breathe => 0.38 + wave(time * 1.65) * 0.62,
-                    Garland::Shimmer => 0.37 + wave(time * 2.2 + y * 18.0 + t * 5.0) * 0.63,
-                    Garland::Wave => 0.27 + wave(time * 3.25 + y * 18.0 - t * 2.3).powi(3) * 0.73,
-                    Garland::Sparkle => {
-                        0.58 + wave(time * 1.28 + i as f32 * 2.3999).powi(12) * 0.42
-                    }
+            let wave = |phase: f32| 0.5 + phase.sin() * 0.5;
+            let (color, pulse) = match (mode, time) {
+                _ if highlight => (color, 1.0),
+                (Garland::Fireflies, time) => firefly_lamp(color, t, y, time.unwrap_or_default()),
+                (Garland::Breathe, Some(time)) => (color, 0.38 + wave(time * 1.65) * 0.62),
+                (Garland::Shimmer, Some(time)) => {
+                    (color, 0.37 + wave(time * 2.2 + y * 18.0 + t * 5.0) * 0.63)
                 }
-            } else {
-                1.0
+                (Garland::Wave, Some(time)) => (
+                    color,
+                    0.27 + wave(time * 3.25 + y * 18.0 - t * 2.3).powi(3) * 0.73,
+                ),
+                (Garland::Sparkle, Some(time)) => (
+                    color,
+                    0.58 + wave(time * 1.28 + i as f32 * 2.3999).powi(12) * 0.42,
+                ),
+                _ => (color, 1.0),
             };
-            lamp_sprite(
-                image,
+            canvas.lamp(
                 (x * width, y * height),
                 radius,
                 color,
@@ -1063,6 +1267,14 @@ pub fn glow(
                 retro,
                 halo,
             );
+            if mode == Garland::Fireflies && !retro && !highlight && pulse > 0.48 {
+                canvas.firefly(
+                    (x * width, y * height),
+                    radius,
+                    level * ((pulse - 0.48) / 0.52),
+                    reward_phase(time.unwrap_or_default()),
+                );
+            }
             i += 1;
         };
         if design.strands.is_empty() {
@@ -1084,9 +1296,9 @@ pub fn glow(
     }
     if design.december_lights && december > 0 {
         for index in 0..december.min(31) {
-            let (x, y) = strand_point(design.silhouette, 0.865, index as f32 / 30.0);
-            lamp_sprite(
-                image,
+            let along = 0.08 + (index as f32 / 30.0) * 0.84;
+            let (x, y) = strand_point(design.silhouette, 0.805, along);
+            canvas.lamp(
                 (x * width, y * height),
                 radius * 0.63,
                 [255, 216, 136],
@@ -1096,6 +1308,39 @@ pub fn glow(
             );
         }
     }
+}
+
+fn firefly_lamp(base: [u8; 3], along: f32, row: f32, time: f32) -> ([u8; 3], f32) {
+    let envelope = |head: f32| {
+        let distance = ((along - head + 0.5_f32).rem_euclid(1.0) - 0.5).abs();
+        (1.0 - distance / 0.19).max(0.0).powi(2)
+    };
+    let amber = envelope(time * 0.19 + row * 0.9);
+    let jade = envelope(0.61 - time * 0.13 + row * 0.42);
+    let (hue, strength): ([u8; 3], f32) = if amber >= jade {
+        ([255, 215, 120], amber)
+    } else {
+        ([171, 252, 157], jade)
+    };
+    let color = std::array::from_fn(|channel| {
+        let start = f32::from(base[channel]);
+        (start + (f32::from(hue[channel]) - start) * strength * 0.75).round() as u8
+    });
+    (color, 0.18 + strength * 0.82)
+}
+
+#[test]
+fn fireflies_move_in_opposite_directions_and_leave_a_dim_background() {
+    let base = [180, 191, 170];
+    let row = 0.50;
+    let (amber, early_amber) = firefly_lamp(base, 0.45, row, 0.0);
+    let (jade, early_jade) = firefly_lamp(base, 0.82, row, 0.0);
+    assert!(early_amber > 0.95 && early_jade > 0.95);
+    assert!(amber[0] > amber[1] && jade[1] > jade[0]);
+    assert!(firefly_lamp(base, 0.15, row, 0.0).1 < 0.25);
+    assert!(firefly_lamp(base, 0.45, row, 1.0).1 < 0.35);
+    assert!(firefly_lamp(base, 0.64, row, 1.0).1 > 0.95);
+    assert!(firefly_lamp(base, 0.69, row, 1.0).1 > 0.95);
 }
 
 pub fn strand_guide(image: &mut RgbaImage, points: &[[f32; 2]]) {
@@ -1120,45 +1365,87 @@ pub fn strand_guide(image: &mut RgbaImage, points: &[[f32; 2]]) {
     }
 }
 
-fn lamp_sprite(
-    image: &mut RgbaImage,
-    center: (f32, f32),
-    r: f32,
-    color: [u8; 3],
-    level: f32,
-    retro: bool,
-    glow: f32,
-) {
-    let (x, y) = center;
-    if retro {
-        let size = r.ceil() as i32;
-        fill(
-            image,
-            x as i32 - size / 2,
-            y as i32 - size / 2,
-            size,
-            size,
-            [color[0], color[1], color[2], (level * 255.0) as u8],
-        );
-        return;
-    }
-    if glow > 0.0 {
-        let halo = r * (0.80 + glow * 1.65);
-        let inverse = halo.recip();
-        let alpha_scale = level * (135.0 + glow * 120.0);
-        region(image, (x - halo, y - halo, x + halo, y + halo), |px, py| {
-            let (dx, dy) = (px - x, py - y);
-            let strength = (1.0 - (dx * dx + dy * dy).sqrt() * inverse).max(0.0);
-            let alpha = (strength * strength * alpha_scale) as u8;
-            (alpha > 0).then_some([color[0], color[1], color[2], alpha])
+struct GarlandCanvas<'a> {
+    image: &'a mut RgbaImage,
+    ornament_mask: Option<&'a GrayImage>,
+}
+
+impl GarlandCanvas<'_> {
+    fn paint(
+        &mut self,
+        bounds: (f32, f32, f32, f32),
+        mut shade: impl FnMut(f32, f32) -> Option<Color>,
+    ) {
+        let mask = self.ornament_mask;
+        region(self.image, bounds, |x, y| {
+            if mask.is_some_and(|mask| mask[(x as u32, y as u32)][0] > 0) {
+                return None;
+            }
+            shade(x, y)
         });
     }
-    circle(
-        image,
-        center,
-        (r * 0.39).max(0.8),
-        [255, 246, 209, (level * 245.0) as u8],
-    );
+
+    fn circle(&mut self, (x, y): (f32, f32), radius: f32, color: Color) {
+        self.paint(
+            (x - radius, y - radius, x + radius, y + radius),
+            circle_shade((x, y), radius, color),
+        );
+    }
+
+    fn firefly(&mut self, (x, y): (f32, f32), radius: f32, opacity: f32, phase: usize) {
+        let sprite = reward_motion::frame(reward_motion::Clip::Firefly, phase);
+        let sprite = &*sprite;
+        let side = (radius * 1.9).max(4.0);
+        let left = x - side / 2.0;
+        let top = y - side * 0.65;
+        self.paint((left, top, left + side, top + side), |px, py| {
+            let sx = ((px - left) / side * sprite.width() as f32) as u32;
+            let sy = ((py - top) / side * sprite.height() as f32) as u32;
+            if sx >= sprite.width() || sy >= sprite.height() {
+                return None;
+            }
+            let [r, g, b, a] = sprite.get_pixel(sx, sy).0;
+            let alpha = (f32::from(a) * opacity) as u8;
+            (alpha > 0).then_some([r, g, b, alpha])
+        });
+    }
+
+    fn lamp(
+        &mut self,
+        (x, y): (f32, f32),
+        r: f32,
+        color: [u8; 3],
+        level: f32,
+        retro: bool,
+        glow: f32,
+    ) {
+        if retro {
+            let size = r.ceil() as i32;
+            let left = (x as i32 - size / 2) as f32;
+            let top = (y as i32 - size / 2) as f32;
+            self.paint(
+                (left, top, left + size as f32, top + size as f32),
+                |_, _| Some([color[0], color[1], color[2], (level * 255.0) as u8]),
+            );
+            return;
+        }
+        if glow > 0.0 {
+            let halo = r * (0.80 + glow * 1.65);
+            let inverse = halo.recip();
+            let alpha_scale = level * (135.0 + glow * 120.0);
+            self.paint((x - halo, y - halo, x + halo, y + halo), |px, py| {
+                let (dx, dy) = (px - x, py - y);
+                let strength = (1.0 - (dx * dx + dy * dy).sqrt() * inverse).max(0.0);
+                let alpha = (strength * strength * alpha_scale) as u8;
+                (alpha > 0).then_some([color[0], color[1], color[2], alpha])
+            });
+        }
+        self.circle(
+            (x, y),
+            (r * 0.39).max(0.8),
+            [255, 246, 209, (level * 245.0) as u8],
+        );
+    }
 }
 
 pub fn plaque_bounds(width: u32, height: u32) -> (i32, i32, i32, i32) {
@@ -1168,6 +1455,24 @@ pub fn plaque_bounds(width: u32, height: u32) -> (i32, i32, i32, i32) {
     let x = (width as i32 - w) / 2;
     let y = height as i32 - h - (height * 0.022) as i32;
     (x, y, w, h)
+}
+
+pub fn mask_plaque(mask: &mut GrayImage, retro: bool) {
+    let (x, y, w, h) = plaque_bounds(mask.width(), mask.height());
+    let corner = if retro { 2 } else { 4 };
+    let left = x.max(0) as u32;
+    let top = y.max(0) as u32;
+    let right = (x + w).clamp(0, mask.width() as i32) as u32;
+    let bottom = (y + h).clamp(0, mask.height() as i32) as u32;
+    for py in top..bottom {
+        for px in left..right {
+            let dx = (px as i32 - x).min(x + w - 1 - px as i32);
+            let dy = (py as i32 - y).min(y + h - 1 - py as i32);
+            if dx + dy >= corner {
+                mask[(px, py)] = image::Luma([255]);
+            }
+        }
+    }
 }
 
 pub fn plaque(image: &mut RgbaImage, retro: bool) -> (i32, i32, i32, i32) {
@@ -1322,4 +1627,197 @@ fn snow_clump(image: &mut RgbaImage, center: (f32, f32), r: f32, alpha: u8, retr
             alpha,
         ])
     });
+}
+
+#[cfg(test)]
+mod visit_tests {
+    use super::*;
+
+    #[test]
+    fn animated_actor_covers_the_star_and_keeps_the_uncovered_part() {
+        let assets = Assets::load().unwrap();
+        let mut design = Design {
+            ornaments: Vec::new(),
+            brightness: 0,
+            topper: Topper::None,
+            ..Design::default()
+        };
+        let patch = || long_visits::Patch {
+            origin: (205, 18),
+            tree: RgbaImage::from_pixel(84, 42, Rgba([180, 90, 45, 255])),
+            mask: GrayImage::from_fn(84, 42, |x, _| image::Luma([if x < 42 { 255 } else { 0 }])),
+            blend: GrayImage::from_pixel(84, 42, image::Luma([255])),
+        };
+        let mut overlap = false;
+        let mut uncovered = false;
+        let (width, height) = (384, 468);
+        let with_no_star = assets.compose_visit(width, height, &design, Some(patch()), 255, None);
+        design.topper = Topper::PolarStar;
+        let with_star = assets.compose_visit(width, height, &design, Some(patch()), 255, Some(4));
+        let mut reference = with_no_star.image.clone();
+        let [x, y] = design.topper_center();
+        assets.paint_topper(
+            &mut reference,
+            (x * width as f32, y * height as f32),
+            Topper::PolarStar,
+            false,
+            None,
+            Some(4),
+        );
+        let mask = with_star.actor_mask.as_ref().unwrap();
+        for (x, y, pixel) in reference.enumerate_pixels() {
+            let at = (x, y);
+            if *pixel == with_no_star.image[at] {
+                continue;
+            }
+            match mask[at][0] {
+                255 => {
+                    overlap = true;
+                    assert_eq!(with_star.image[at], with_no_star.image[at]);
+                }
+                0 => {
+                    uncovered = true;
+                    assert_eq!(&with_star.image[at], pixel);
+                }
+                _ => {}
+            }
+        }
+        assert!(overlap && uncovered);
+    }
+
+    #[test]
+    fn long_visits_keep_the_original_crown_and_mask_the_toys_and_garland() {
+        let assets = Assets::load().expect("embedded assets");
+        let fixture = long_visits::test_pack(3, 6);
+        let supplied = std::env::var_os("ELOCHKA_TEST_SQUIRREL_PACK").map(std::path::PathBuf::from);
+        let mut pack = long_visits::Pack::open(supplied.as_deref().unwrap_or(&fixture.path))
+            .expect("valid pack");
+        for clip in 0..pack.clip_count() {
+            let count = pack.frame_count(clip);
+            let frame = |index| long_visits::Frame {
+                clip,
+                index,
+                fade: 255,
+            };
+            assert!(pack.decode(frame(0)).is_none());
+            assert!(pack.decode(frame(count - 1)).is_none());
+            for index in 2..count - 2 {
+                let patch = pack
+                    .decode(frame(index))
+                    .expect("valid high-resolution patch");
+                assert_eq!(patch.tree.dimensions(), patch.mask.dimensions());
+                assert_eq!(patch.tree.dimensions(), patch.blend.dimensions());
+                assert!(
+                    patch
+                        .mask
+                        .pixels()
+                        .zip(patch.blend.pixels())
+                        .all(|(m, b)| m[0] <= b[0])
+                );
+            }
+
+            let index = count / 2;
+            let mut design = Design {
+                ornaments: Vec::new(),
+                brightness: 0,
+                presents: false,
+                ..Design::default()
+            };
+            for (w, h) in [(164, 200), (384, 468)] {
+                let normal = assets.compose(w, h, Theme::Classic, &design);
+                let first = assets.compose_visit(w, h, &design, pack.decode(frame(0)), 0, None);
+                assert_eq!(normal.image, first.image);
+
+                let patch = pack.decode(frame(index)).unwrap();
+                let (left, top, right, bottom) = (
+                    scale_patch_edge(patch.origin.0, w, long_visits::PATCH_CANVAS_WIDTH),
+                    scale_patch_edge(patch.origin.1, h, long_visits::PATCH_CANVAS_HEIGHT),
+                    scale_patch_edge(
+                        patch.origin.0 + patch.tree.width(),
+                        w,
+                        long_visits::PATCH_CANVAS_WIDTH,
+                    ),
+                    scale_patch_edge(
+                        patch.origin.1 + patch.tree.height(),
+                        h,
+                        long_visits::PATCH_CANVAS_HEIGHT,
+                    ),
+                );
+                let undecorated = assets.compose_visit(w, h, &design, Some(patch), 255, None);
+                for (x, y, pixel) in undecorated.image.enumerate_pixels() {
+                    if !(left..right).contains(&x) || !(top..bottom).contains(&y) {
+                        assert_eq!(*pixel, normal.image[(x, y)]);
+                    }
+                }
+                let actor = undecorated.ornament_mask.as_ref().unwrap();
+                let (x, y, _) = actor
+                    .enumerate_pixels()
+                    .find(|(x, y, p)| *x > 12 && *x < w - 12 && *y > 25 && p[0] == 255)
+                    .unwrap();
+                design.ornaments.push(Ornament::new(
+                    OrnamentKind::Ruby,
+                    x as f32 / w as f32,
+                    y as f32 / h as f32,
+                ));
+                let decorated =
+                    assets.compose_visit(w, h, &design, pack.decode(frame(index)), 255, None);
+                assert_eq!(decorated.image[(x, y)], undecorated.image[(x, y)]);
+                assert_eq!(decorated.ornament_mask.as_ref().unwrap()[(x, y)][0], 255);
+
+                let mut lit = undecorated.image;
+                design.ornaments.clear();
+                design.brightness = 100;
+                glow(
+                    &mut lit,
+                    Some(actor),
+                    &design,
+                    Theme::Classic,
+                    None,
+                    0,
+                    false,
+                );
+                assert_eq!(lit[(x, y)], decorated.image[(x, y)]);
+                design.brightness = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn garland_leaves_plaque_pixels_untouched_when_masked() {
+        let mut design = Design::preset(crate::model::Look::Classic);
+        design.december_lights = true;
+        design.brightness = 100;
+        design.glow = 100;
+        design.strands.push(Strand {
+            points: vec![[0.10, 0.90], [0.90, 0.90]],
+            density: 18,
+            lights: None,
+            mode: None,
+        });
+        let (w, h) = (246, 300);
+        let mut image = RgbaImage::new(w, h);
+        plaque(&mut image, false);
+        let before = image.clone();
+        let mut mask = GrayImage::new(w, h);
+        mask_plaque(&mut mask, false);
+        glow(
+            &mut image,
+            Some(&mask),
+            &design,
+            Theme::Classic,
+            None,
+            31,
+            false,
+        );
+        let (px, py, pw, ph) = plaque_bounds(w, h);
+        for y in (py as u32)..((py + ph) as u32) {
+            for x in (px as u32)..((px + pw) as u32) {
+                assert_eq!(
+                    image[(x, y)],
+                    before[(x, y)],
+                    "plaque pixel ({x}, {y}) modified"
+                );
+            }
+        }
+    }
 }

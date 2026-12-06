@@ -18,7 +18,10 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
+          rustup toolchain install nightly-2026-07-14 --profile minimal --component rust-src
 
       - name: Check version
         run: |
@@ -38,16 +41,21 @@ jobs:
           cargo +1.97.1 clippy --locked --all-targets -- -D warnings
           cargo +1.97.1 test --locked --release
           cargo +1.97.1 build --locked --release --target x86_64-pc-windows-msvc
+          cargo +nightly-2026-07-14 test -Z build-std --locked --release --target i686-win7-windows-msvc
+          cargo +nightly-2026-07-14 build -Z build-std --locked --release --target i686-win7-windows-msvc
 
       - name: Package
         run: |
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/elochka.exe dist/elochka.exe
-          $checksum = (Get-FileHash dist/elochka.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$checksum  elochka.exe" | Set-Content -Encoding ascii dist/elochka.exe.sha256
+          Copy-Item target/i686-win7-windows-msvc/release/elochka.exe dist/elochka-x86.exe
+          foreach ($asset in @('elochka.exe', 'elochka-x86.exe')) {
+            $checksum = (Get-FileHash "dist/$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$checksum  $asset" | Set-Content -Encoding ascii "dist/$asset.sha256"
+          }
 
-      - name: Publish release
+      - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME dist/elochka.exe dist/elochka.exe.sha256 --verify-tag --generate-notes --title "Ёлочка $env:GITHUB_REF_NAME"
+          gh release create $env:GITHUB_REF_NAME dist/elochka.exe dist/elochka.exe.sha256 dist/elochka-x86.exe dist/elochka-x86.exe.sha256 --draft --verify-tag --generate-notes --title "Ёлочка $env:GITHUB_REF_NAME"

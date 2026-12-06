@@ -1,2 +1,7 @@
 /target/
 /dist/
+/assets/squirrel/visits/*.visit
+__pycache__/
+
+# Local preview outputs and Antigravity verification artifacts.
+/_handoff/

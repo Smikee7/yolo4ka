@@ -114,10 +114,12 @@ pub enum OrnamentKind {
     FeltMitten,
     PearlDrop,
     BerrySprig,
+    ForestLantern,
+    SnowGlobe,
 }
 
 impl OrnamentKind {
-    pub const ALL: [(Self, &'static str); 37] = [
+    pub const ALL: [(Self, &'static str); 39] = [
         (Self::Ruby, "Рубин"),
         (Self::Gold, "Золото"),
         (Self::Ice, "Лёд"),
@@ -155,6 +157,8 @@ impl OrnamentKind {
         (Self::FeltMitten, "Варежка"),
         (Self::PearlDrop, "Жемчуг"),
         (Self::BerrySprig, "Ягоды"),
+        (Self::ForestLantern, "Фонарь"),
+        (Self::SnowGlobe, "Снежный шар"),
     ];
 
     pub fn is_vintage(self) -> bool {
@@ -196,7 +200,12 @@ impl OrnamentKind {
             || self.is_coastal()
             || matches!(
                 self,
-                Self::Acorn | Self::BrassBell | Self::CrystalDrop | Self::Gift
+                Self::Acorn
+                    | Self::BrassBell
+                    | Self::CrystalDrop
+                    | Self::Gift
+                    | Self::ForestLantern
+                    | Self::SnowGlobe
             )
     }
 
@@ -259,11 +268,13 @@ pub enum Topper {
     Moon,
     GasSign,
     NeonSix,
+    PolarStar,
 }
 
 impl Topper {
-    pub const ALL: [(Self, &'static str); 8] = [
+    pub const ALL: [(Self, &'static str); 9] = [
         (Self::Star, "Звезда"),
+        (Self::PolarStar, "Полярная звезда"),
         (Self::Snowflake, "Снежинка"),
         (Self::Finial, "Стеклянный шпиль"),
         (Self::Bow, "Бант"),
@@ -309,16 +320,25 @@ pub enum Garland {
     Shimmer,
     Wave,
     Sparkle,
+    Fireflies,
 }
 
 impl Garland {
-    pub const ALL: [(Self, &'static str); 5] = [
+    pub const ALL: [(Self, &'static str); 6] = [
         (Self::Steady, "Ровный свет"),
         (Self::Breathe, "Дыхание"),
         (Self::Shimmer, "Перелив"),
         (Self::Wave, "Волна"),
         (Self::Sparkle, "Искры"),
+        (Self::Fireflies, "Светлячки"),
     ];
+
+    pub fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|(mode, _)| *mode == self)
+            .unwrap()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -454,6 +474,7 @@ pub struct Design {
     #[serde(default)]
     pub mode: Garland,
     pub animate: bool,
+    #[serde(default)]
     pub december_lights: bool,
     pub snow: bool,
     pub snow_density: u8,
@@ -717,7 +738,7 @@ impl Design {
             },
             mode,
             animate: mode != Garland::Steady,
-            december_lights: true,
+            december_lights: false,
             snow: false,
             snow_density: 32,
             silhouette: match look {
@@ -755,6 +776,16 @@ impl Design {
                     strand.mode.unwrap_or_else(|| self.effective_mode()) != Garland::Steady
                 })
             }
+    }
+
+    pub fn rewards_move(&self) -> bool {
+        self.topper == Topper::PolarStar
+            || self.ornaments.iter().any(|ornament| {
+                matches!(
+                    ornament.kind,
+                    OrnamentKind::Acorn | OrnamentKind::ForestLantern | OrnamentKind::SnowGlobe
+                )
+            })
     }
 
     fn normalize(&mut self) {
@@ -799,12 +830,42 @@ pub struct SavedDesign {
     pub design: Design,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reminder {
     pub hour: u32,
     pub minute: u32,
     pub label: String,
     pub lunch: bool,
+}
+
+impl Reminder {
+    fn new(hour: u32, minute: u32, label: &str, lunch: bool) -> Self {
+        Self {
+            hour,
+            minute,
+            label: label.into(),
+            lunch,
+        }
+    }
+
+    pub fn time(&self) -> String {
+        format!("{:02}:{:02}", self.hour, self.minute)
+    }
+}
+
+fn original_reminders() -> [Reminder; 3] {
+    [
+        Reminder::new(10, 0, "Перерыв", false),
+        Reminder::new(12, 0, "Обед", true),
+        Reminder::new(15, 0, "Перерыв", false),
+    ]
+}
+
+fn end_of_day_reminders() -> [Reminder; 2] {
+    [
+        Reminder::new(16, 30, "Заполняем трудозатраты", false),
+        Reminder::new(17, 0, "Домой", false),
+    ]
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -830,7 +891,7 @@ pub struct Settings {
     pub detailed: bool,
     pub reminders_enabled: bool,
     pub weekdays: [bool; 7],
-    pub reminders: [Reminder; 3],
+    pub reminders: Vec<Reminder>,
     pub fullscreen: bool,
     pub sound: bool,
     pub reminder_screen: ReminderScreen,
@@ -843,7 +904,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: 2,
             theme: Theme::Classic,
             designs: [Design::default(), Design::preset(Look::Retro)],
             saved: Vec::new(),
@@ -855,26 +916,10 @@ impl Default for Settings {
             detailed: false,
             reminders_enabled: true,
             weekdays: [true, true, true, true, true, false, false],
-            reminders: [
-                Reminder {
-                    hour: 10,
-                    minute: 0,
-                    label: "Перерыв".into(),
-                    lunch: false,
-                },
-                Reminder {
-                    hour: 12,
-                    minute: 0,
-                    label: "Обед".into(),
-                    lunch: true,
-                },
-                Reminder {
-                    hour: 15,
-                    minute: 0,
-                    label: "Перерыв".into(),
-                    lunch: false,
-                },
-            ],
+            reminders: original_reminders()
+                .into_iter()
+                .chain(end_of_day_reminders())
+                .collect(),
             fullscreen: false,
             sound: false,
             reminder_screen: ReminderScreen::Tree,
@@ -911,7 +956,13 @@ impl Settings {
     pub fn load(path: &Path) -> (Self, Option<String>) {
         match fs::read(path) {
             Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
-                Ok(mut settings) if settings.version == 1 => {
+                Ok(mut settings) if matches!(settings.version, 1 | 2) => {
+                    if settings.version == 1 {
+                        if settings.reminders == original_reminders() {
+                            settings.reminders.extend(end_of_day_reminders());
+                        }
+                        settings.version = 2;
+                    }
                     settings.height = settings.height.clamp(MIN_HEIGHT, MAX_HEIGHT);
                     settings.saved.truncate(50);
                     for design in &mut settings.designs {
@@ -967,7 +1018,17 @@ impl Settings {
 
 pub fn config_path() -> io::Result<PathBuf> {
     let profile = env::var_os("LOCALAPPDATA").ok_or_else(|| io::Error::other("LOCALAPPDATA"))?;
-    Ok(PathBuf::from(profile).join("Elochka").join("settings.json"))
+    Ok(PathBuf::from(profile)
+        .join("Elochka")
+        .join("settings-v2.json"))
+}
+
+pub fn config_source(path: &Path) -> PathBuf {
+    if matches!(path.try_exists(), Ok(false)) {
+        path.with_file_name("settings.json")
+    } else {
+        path.to_owned()
+    }
 }
 
 pub fn wide_path(path: &Path) -> Vec<u16> {
@@ -1226,9 +1287,133 @@ mod tests {
         let event = next_reminder(&settings, friday).unwrap();
         assert_eq!(event.index, 2);
         assert_eq!(event.at, local(2026, 11, 27, 15, 0, 0));
-        let monday = next_reminder(&settings, event.at).unwrap();
+        let report = next_reminder(&settings, event.at).unwrap();
+        assert_eq!(report.at, local(2026, 11, 27, 16, 30, 0));
+        let home = next_reminder(&settings, report.at).unwrap();
+        assert_eq!(home.at, local(2026, 11, 27, 17, 0, 0));
+        let monday = next_reminder(&settings, home.at).unwrap();
         assert_eq!(monday.at, local(2026, 11, 30, 10, 0, 0));
         settings.reminders_enabled = false;
         assert!(next_reminder(&settings, friday).is_none());
+    }
+
+    #[test]
+    fn reminder_migration_extends_only_the_original_schedule_and_keeps_deletions() {
+        let path = env::temp_dir().join(format!("elochka-reminders-{}.json", std::process::id()));
+        let mut settings = Settings {
+            version: 1,
+            reminders: original_reminders().into(),
+            ..Settings::default()
+        };
+        settings.save(&path).unwrap();
+        let (migrated, notice) = Settings::load(&path);
+        assert!(notice.is_none());
+        assert_eq!(migrated.version, 2);
+        assert_eq!(migrated.reminders, Settings::default().reminders);
+
+        settings.reminders[0].label = "Моё напоминание".into();
+        settings.save(&path).unwrap();
+        let (mut migrated, notice) = Settings::load(&path);
+        assert!(notice.is_none());
+        assert_eq!(migrated.reminders, settings.reminders);
+        migrated.reminders.clear();
+        migrated.save(&path).unwrap();
+        let (reloaded, notice) = Settings::load(&path);
+        let _ = fs::remove_file(&path);
+        assert!(notice.is_none());
+        assert!(reloaded.reminders.is_empty());
+        assert!(next_reminder(&reloaded, local(2026, 11, 27, 9, 0, 0)).is_none());
+    }
+
+    #[test]
+    fn upgrading_preserves_the_original_profile_for_rollback() {
+        let directory = env::temp_dir().join(format!("elochka-upgrade-{}", std::process::id()));
+        let previous_path = directory.join("settings.json");
+        let current_path = directory.join("settings-v2.json");
+        let settings = Settings {
+            version: 1,
+            height: 300,
+            reminders: original_reminders().into(),
+            ..Settings::default()
+        };
+        settings.save(&previous_path).unwrap();
+        let previous_bytes = fs::read(&previous_path).unwrap();
+
+        let source = config_source(&current_path);
+        let (mut migrated, notice) = Settings::load(&source);
+        assert_eq!(source, previous_path);
+        assert!(notice.is_none());
+        assert_eq!(migrated.height, 300);
+        assert_eq!(migrated.version, 2);
+        migrated.height = 320;
+        migrated.save(&current_path).unwrap();
+
+        assert_eq!(config_source(&current_path), current_path);
+        assert_eq!(Settings::load(&current_path).0.height, 320);
+        assert_eq!(fs::read(&previous_path).unwrap(), previous_bytes);
+        fs::remove_file(previous_path).unwrap();
+        fs::remove_file(current_path).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn squirrel_history_deduplicates_dates_and_settings_persist_across_restart() {
+        let mut settings = Settings {
+            squirrel: SquirrelMode::Rare,
+            ..Settings::default()
+        };
+        assert!(settings.squirrel_days.insert("2026-12-01".into()));
+        assert!(!settings.squirrel_days.insert("2026-12-01".into()));
+        assert!(settings.squirrel_days.insert("2026-12-02".into()));
+        assert!(settings.squirrel_days.insert("2026-12-03".into()));
+        assert_eq!(settings.squirrel_days.len(), 3);
+
+        let path = env::temp_dir().join(format!("elochka-test-{}.json", std::process::id()));
+        settings.save(&path).expect("save settings");
+        let (reloaded, notice) = Settings::load(&path);
+        let _ = fs::remove_file(&path);
+        assert!(notice.is_none());
+        assert_eq!(reloaded.squirrel, SquirrelMode::Rare);
+        assert_eq!(reloaded.squirrel_days, settings.squirrel_days);
+    }
+
+    #[test]
+    fn custom_presets_and_squirrel_progress_persist_with_same_day_dedup() {
+        let mut settings = Settings {
+            squirrel: SquirrelMode::Hover,
+            ..Settings::default()
+        };
+        let mut custom = Design::preset(Look::Classic);
+        custom.silhouette = Silhouette::Pine;
+        settings.saved.push(SavedDesign {
+            name: "Мой набор".into(),
+            theme: Theme::Classic,
+            design: custom.clone(),
+        });
+        // Click + menu feed on the same calendar date produce one entry.
+        assert!(settings.squirrel_days.insert("2026-12-04".into()));
+        assert!(!settings.squirrel_days.insert("2026-12-04".into()));
+        assert_eq!(settings.squirrel_days.len(), 1);
+
+        let path = env::temp_dir().join(format!("elochka-custom-{}.json", std::process::id()));
+        settings.save(&path).expect("save settings");
+        let (reloaded, notice) = Settings::load(&path);
+        let _ = fs::remove_file(&path);
+        assert!(notice.is_none());
+        assert_eq!(reloaded.squirrel, SquirrelMode::Hover);
+        assert_eq!(reloaded.squirrel_days.len(), 1);
+        assert_eq!(reloaded.saved.len(), 1);
+        assert_eq!(reloaded.saved[0].name, "Мой набор");
+        assert_eq!(reloaded.saved[0].design.silhouette, Silhouette::Pine);
+    }
+
+    #[test]
+    fn built_in_presets_disable_december_lights_by_default() {
+        for (look, _, _) in Look::ALL {
+            assert!(
+                !Design::preset(look).december_lights,
+                "{look:?} should not enable december_lights by default"
+            );
+        }
     }
 }

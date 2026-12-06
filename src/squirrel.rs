@@ -1,9 +1,20 @@
 use crate::{
-    model::{Silhouette, SquirrelMode},
+    model::{OrnamentKind, Silhouette, SquirrelMode, Theme},
     platform::scale,
 };
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::RECT;
+
+pub const LEGACY_TICK_MS: u32 = 56;
+pub const IDLE_TICK_MS: u32 = 180;
+pub const BASE_EXPLORING_DURATION_MS: u64 = 2700;
+pub const BASE_HUNGRY_DURATION_MS: u64 = 6000;
+pub const BASE_EATING_DURATION_MS: u64 = 3600;
+const ROUTE_COUNT: usize = 3;
+
+pub const fn supports_pack(silhouette: Silhouette, theme: Theme) -> bool {
+    matches!(silhouette, Silhouette::Spruce) && matches!(theme, Theme::Classic)
+}
 
 const REQUESTS: &[&str] = &[
     "Орехи где,\nЛебовски?",
@@ -47,13 +58,92 @@ const THANKS: &[&str] = &[
     "Ну всё.\nЯ в ореховом раю.",
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reward {
+    Acorn,
+    Lantern,
+    SnowGlobe,
+    Fireflies,
+    PolarStar,
+}
+
+impl Reward {
+    const ALL: [Self; 5] = [
+        Self::Acorn,
+        Self::Lantern,
+        Self::SnowGlobe,
+        Self::Fireflies,
+        Self::PolarStar,
+    ];
+
+    pub const fn unlocked(self, days: usize) -> bool {
+        days >= self.day()
+    }
+
+    pub const fn for_ornament(kind: OrnamentKind) -> Option<Self> {
+        match kind {
+            OrnamentKind::Acorn => Some(Self::Acorn),
+            OrnamentKind::ForestLantern => Some(Self::Lantern),
+            OrnamentKind::SnowGlobe => Some(Self::SnowGlobe),
+            _ => None,
+        }
+    }
+
+    pub fn ornament_available(kind: OrnamentKind, days: usize) -> bool {
+        Self::for_ornament(kind).is_none_or(|reward| reward.unlocked(days))
+    }
+
+    pub const fn day(self) -> usize {
+        match self {
+            Self::Acorn => 1,
+            Self::Lantern => 2,
+            Self::SnowGlobe => 4,
+            Self::Fireflies => 7,
+            Self::PolarStar => 8,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Acorn => "жёлудь",
+            Self::Lantern => "лесной фонарь",
+            Self::SnowGlobe => "снежный шар",
+            Self::Fireflies => "гирлянда «Светлячки»",
+            Self::PolarStar => "Полярная звезда",
+        }
+    }
+
+    const fn thanks(self) -> &'static str {
+        match self {
+            Self::Acorn => "Дарю жёлудь!\nИщи в подарках.",
+            Self::Lantern => "Дарю лесной фонарь!\nПовесь его на ветку.",
+            Self::SnowGlobe => "Снежный шар тебе.\nВнутри своя ёлочка!",
+            Self::Fireflies => "Светлячки прилетели!\nПоищи их в гирлянде.",
+            Self::PolarStar => "Вот тебе звезда!\nИщи её среди верхушек.",
+        }
+    }
+
+    pub fn earned_on(days: usize) -> Option<Self> {
+        Self::ALL.into_iter().find(|reward| reward.day() == days)
+    }
+
+    pub fn next_after(days: usize) -> Option<Self> {
+        Self::ALL.into_iter().find(|reward| reward.day() > days)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Squirrel {
     hover_since: Option<Instant>,
     hover_used: bool,
     next_visit: Option<Instant>,
     visit: Option<Visit>,
-    route: usize,
+    packed_visit: Option<crate::packed_squirrel::Visit>,
+    queued_feed: Option<Option<Reward>>,
+    next_preview: usize,
+    next_ambient: usize,
+    sniff_next_r0: bool,
+    next_route: usize,
     request_index: usize,
     thanks_index: usize,
 }
@@ -66,6 +156,7 @@ struct Visit {
     stay: bool,
     route: usize,
     phrase: Option<&'static str>,
+    initial_opacity: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -85,6 +176,12 @@ pub struct Pose {
     pub phrase: Option<&'static str>,
 }
 
+impl Pose {
+    pub fn shows_eating_phrase(&self) -> bool {
+        self.opacity >= 0.27 && self.mood == Mood::Eating && self.frame == 3
+    }
+}
+
 impl Squirrel {
     pub fn new(seed: usize) -> Self {
         Self {
@@ -96,63 +193,178 @@ impl Squirrel {
 
     pub fn reset(&mut self) {
         self.visit = None;
+        self.packed_visit = None;
+        self.queued_feed = None;
         self.next_visit = None;
         self.hover_since = None;
         self.hover_used = false;
     }
 
-    fn start(&mut self, now: Instant, mood: Mood, days: usize) {
-        let same_perch = mood == Mood::Eating
-            && self
-                .visit
-                .as_ref()
-                .is_some_and(|visit| visit.mood == Mood::Hungry);
-        if !same_perch {
-            let routes = if days >= 3 { 3 } else { 1 };
-            self.route = (self.route + 1) % routes;
-        }
-        let duration = match mood {
-            Mood::Exploring => 2700,
-            Mood::Hungry => 6000,
-            Mood::Eating => 3600,
+    fn start(&mut self, now: Instant, mood: Mood, reward: Option<Reward>) {
+        self.packed_visit = None;
+        self.queued_feed = None;
+        let prev = self.visit.as_ref().filter(|visit| now < visit.end);
+        let perch = prev.filter(|visit| mood == Mood::Eating && visit.mood == Mood::Hungry);
+        let route = if let Some(visit) = perch {
+            visit.route
+        } else {
+            let route = self.next_route;
+            self.next_route = (route + 1) % ROUTE_COUNT;
+            route
         };
-        let phrase = match mood {
+        let same_perch = perch.is_some();
+        let stay = same_perch || mood == Mood::Hungry;
+        let initial_opacity = if same_perch {
+            prev.map_or(0.0, |visit| visit_opacity(visit, now))
+        } else {
+            0.0
+        };
+        let duration = match mood {
+            Mood::Exploring => BASE_EXPLORING_DURATION_MS,
+            Mood::Hungry => BASE_HUNGRY_DURATION_MS,
+            Mood::Eating => BASE_EATING_DURATION_MS,
+        };
+        let phrase = self.phrase(mood, reward);
+        self.visit = Some(Visit {
+            start: now,
+            end: now + Duration::from_millis(duration),
+            mood,
+            stay,
+            route,
+            phrase,
+            initial_opacity,
+        });
+        self.schedule_route(now, route);
+    }
+
+    fn schedule_route(&mut self, now: Instant, route: usize) {
+        self.next_visit = Some(now + Duration::from_secs(240 + (route as u64 * 41)));
+    }
+
+    fn phrase(&mut self, mood: Mood, reward: Option<Reward>) -> Option<&'static str> {
+        match mood {
             Mood::Exploring => None,
             Mood::Hungry => {
                 let phrase = REQUESTS[self.request_index];
                 self.request_index = (self.request_index + 1) % REQUESTS.len();
                 Some(phrase)
             }
-            Mood::Eating => {
+            Mood::Eating => Some(if let Some(reward) = reward {
+                reward.thanks()
+            } else {
                 let phrase = THANKS[self.thanks_index];
                 self.thanks_index = (self.thanks_index + 1) % THANKS.len();
-                Some(phrase)
+                phrase
+            }),
+        }
+    }
+
+    fn start_packed(&mut self, now: Instant, mood: Mood, reward: Option<Reward>) {
+        self.visit = None;
+        let route = self.next_route;
+        self.schedule_route(now, route);
+        let visit = match mood {
+            Mood::Exploring => {
+                let visit = crate::packed_squirrel::Visit::autonomous(now, self.next_ambient, true);
+                self.next_ambient += 1;
+                visit
+            }
+            Mood::Hungry | Mood::Eating => {
+                self.next_route = (route + 1) % ROUTE_COUNT;
+                let sniff = if route == 0 && mood == Mood::Hungry {
+                    let sniff = self.sniff_next_r0;
+                    self.sniff_next_r0 = !sniff;
+                    sniff
+                } else {
+                    false
+                };
+                let phrase = self.phrase(mood, reward);
+                crate::packed_squirrel::Visit::interactive(
+                    now,
+                    route,
+                    sniff,
+                    phrase.filter(|_| mood == Mood::Hungry),
+                    phrase.filter(|_| mood == Mood::Eating),
+                )
             }
         };
-        self.visit = Some(Visit {
-            start: now,
-            end: now + Duration::from_millis(duration),
-            mood,
-            stay: same_perch || mood == Mood::Hungry || days == 0,
-            route: self.route,
-            phrase,
-        });
-        self.next_visit = Some(now + Duration::from_secs(240 + (self.route as u64 * 41)));
+        self.packed_visit = Some(visit);
     }
 
-    pub fn feed(&mut self, now: Instant, days: usize) {
-        self.start(now, Mood::Eating, days);
+    pub fn preview_long_visit(&mut self, now: Instant) {
+        self.packed_visit = Some(crate::packed_squirrel::Visit::autonomous(
+            now,
+            self.next_preview,
+            false,
+        ));
+        self.next_preview += 1;
     }
 
+    pub fn packed_pose(&self) -> Option<crate::packed_squirrel::Pose> {
+        self.packed_visit.as_ref()?.pose()
+    }
+
+    pub fn has_packed_visit(&self) -> bool {
+        self.packed_visit.is_some()
+    }
+
+    pub fn feed_packed(&mut self, now: Instant, reward: Option<Reward>) {
+        match self.packed_visit.as_ref() {
+            Some(visit) if visit.can_feed() => {
+                let phrase = self.phrase(Mood::Eating, reward).unwrap();
+                self.packed_visit.as_mut().unwrap().feed(phrase);
+            }
+            Some(visit) if visit.is_autonomous() => {
+                self.queued_feed.get_or_insert(reward);
+            }
+            Some(_) => (),
+            None => self.start_packed(now, Mood::Eating, reward),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn feed(&mut self, now: Instant) {
+        self.feed_with(now, None);
+    }
+
+    pub fn feed_with(&mut self, now: Instant, reward: Option<Reward>) {
+        self.start(now, Mood::Eating, reward);
+    }
+
+    #[cfg(test)]
     pub fn poll(
         &mut self,
         mode: SquirrelMode,
         over_tree: bool,
         over_pet: bool,
         now: Instant,
-        days: usize,
         fed_today: bool,
     ) -> bool {
+        self.poll_with_pack(mode, over_tree, over_pet, now, fed_today, false)
+    }
+
+    pub fn poll_with_pack(
+        &mut self,
+        mode: SquirrelMode,
+        over_tree: bool,
+        over_pet: bool,
+        now: Instant,
+        fed_today: bool,
+        full_pack: bool,
+    ) -> bool {
+        if let Some(visit) = &mut self.packed_visit {
+            if mode != SquirrelMode::Off && full_pack && visit.advance(now, over_pet) {
+                return false;
+            }
+            self.packed_visit = None;
+            if let Some(reward) = self.queued_feed.take()
+                && mode != SquirrelMode::Off
+                && full_pack
+            {
+                self.start_packed(now, Mood::Eating, reward);
+            }
+            return true;
+        }
         let mut redraw = false;
         if let Some(visit) = &mut self.visit
             && visit.mood == Mood::Hungry
@@ -165,36 +377,42 @@ impl Squirrel {
             redraw = true;
         }
         let over_tree = over_tree || over_pet;
-        if !over_tree {
-            self.hover_since = None;
-            self.hover_used = false;
-        }
-        let hover = over_tree
-            && !self.hover_used
-            && now - *self.hover_since.get_or_insert(now) >= Duration::from_millis(480);
-        let rare = mode == SquirrelMode::Rare
-            && now
-                >= *self
+        let due = match mode {
+            SquirrelMode::Hover if over_tree => {
+                !self.hover_used
+                    && now - *self.hover_since.get_or_insert(now) >= Duration::from_millis(480)
+            }
+            SquirrelMode::Hover => {
+                self.hover_since = None;
+                self.hover_used = false;
+                false
+            }
+            SquirrelMode::Rare => {
+                now >= *self
                     .next_visit
-                    .get_or_insert(now + Duration::from_secs(120));
-        if self.visit.is_none() && (hover || rare) {
-            self.hover_used = over_tree;
-            self.start(
-                now,
-                if fed_today {
-                    Mood::Exploring
-                } else {
-                    Mood::Hungry
-                },
-                days,
-            );
+                    .get_or_insert(now + Duration::from_secs(120))
+            }
+            SquirrelMode::Off => false,
+        };
+        if self.visit.is_none() && due {
+            self.hover_used = mode == SquirrelMode::Hover;
+            let mood = if fed_today {
+                Mood::Exploring
+            } else {
+                Mood::Hungry
+            };
+            if full_pack {
+                self.start_packed(now, mood, None);
+            } else {
+                self.start(now, mood, None);
+            }
             return true;
         }
         redraw
     }
 
     pub fn active(&self) -> bool {
-        self.visit.is_some()
+        self.visit.is_some() || self.packed_visit.is_some()
     }
 
     pub fn pose(&self, silhouette: Silhouette, now: Instant) -> Option<Pose> {
@@ -235,13 +453,18 @@ impl Squirrel {
             } else {
                 !visit.stay && t >= 1.70
             },
-            opacity: (t * 6.0)
-                .min((visit.end - now).as_secs_f32() * 4.0)
-                .clamp(0.0, 1.0),
+            opacity: visit_opacity(visit, now),
             mood: visit.mood,
             phrase: visit.phrase,
         })
     }
+}
+
+fn visit_opacity(visit: &Visit, now: Instant) -> f32 {
+    let t = now.saturating_duration_since(visit.start).as_secs_f32();
+    let fade_in = visit.initial_opacity + t * 6.0;
+    let fade_out = visit.end.saturating_duration_since(now).as_secs_f32() * 4.0;
+    fade_in.min(fade_out).clamp(0.0, 1.0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,6 +546,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rare_visits_wait_for_the_timer_despite_mouse_activity() {
+        let start = Instant::now();
+        let mut squirrel = Squirrel::default();
+        assert!(!squirrel.poll(SquirrelMode::Rare, true, false, start, false));
+        assert!(!squirrel.poll(
+            SquirrelMode::Rare,
+            true,
+            false,
+            start + Duration::from_secs(1),
+            false,
+        ));
+        let due = start + Duration::from_secs(120);
+        assert!(squirrel.poll(SquirrelMode::Rare, false, false, due, false));
+        assert_eq!(
+            squirrel.pose(Silhouette::Spruce, due).unwrap().mood,
+            Mood::Hungry
+        );
+    }
+
+    #[test]
+    fn reward_messages_are_shown_in_the_thanks_phase() {
+        let start = Instant::now();
+        let mut squirrel = Squirrel::default();
+        for reward in Reward::ALL {
+            let day = reward.day();
+            assert_eq!(Reward::earned_on(day), Some(reward));
+            assert_eq!(Reward::next_after(day - 1), Some(reward));
+            let fed = start + Duration::from_secs(day as u64 * 8);
+            squirrel.feed_with(fed, Some(reward));
+            let pickup = squirrel
+                .pose(Silhouette::Spruce, fed + Duration::from_millis(900))
+                .unwrap();
+            let thanks = squirrel
+                .pose(Silhouette::Spruce, fed + Duration::from_millis(2700))
+                .unwrap();
+            assert!(!pickup.shows_eating_phrase());
+            assert!(thanks.shows_eating_phrase());
+            assert_eq!(thanks.phrase, Some(reward.thanks()));
+        }
+        assert_eq!(Reward::earned_on(6), None);
+        assert_eq!(Reward::next_after(8), None);
+        assert!(!Reward::ornament_available(OrnamentKind::ForestLantern, 1));
+        assert!(Reward::ornament_available(OrnamentKind::ForestLantern, 2));
+        assert!(!Reward::ornament_available(OrnamentKind::SnowGlobe, 3));
+        assert!(Reward::ornament_available(OrnamentKind::SnowGlobe, 4));
+    }
+
+    #[test]
     fn hovering_requires_a_dwell_and_a_fresh_entry_for_the_next_visit() {
         let start = Instant::now();
         let mut squirrel = Squirrel::default();
@@ -332,7 +603,6 @@ mod tests {
                 over,
                 false,
                 start + Duration::from_millis(ms),
-                0,
                 true,
             )
         };
@@ -347,14 +617,14 @@ mod tests {
     }
 
     #[test]
-    fn feeding_unlocks_routes_and_finishes_with_the_nut_pose() {
+    fn feeding_changes_routes_and_finishes_with_the_nut_pose() {
         let now = Instant::now();
         let mut squirrel = Squirrel::default();
-        squirrel.feed(now, 2);
+        squirrel.feed(now);
         let elapsed = now + Duration::from_secs(2);
         let first = squirrel.pose(Silhouette::Spruce, elapsed).unwrap();
         assert_eq!(first.frame, 3);
-        squirrel.feed(now, 3);
+        squirrel.feed(now);
         let new_route = squirrel.pose(Silhouette::Spruce, elapsed).unwrap();
         let fir = squirrel.pose(Silhouette::Fir, elapsed).unwrap();
         assert_ne!(first.foot, new_route.foot);
@@ -365,11 +635,11 @@ mod tests {
     fn hungry_squirrel_waits_under_the_cursor_and_eats_on_the_same_branch() {
         let now = Instant::now();
         let mut squirrel = Squirrel::default();
-        squirrel.poll(SquirrelMode::Hover, true, false, now, 4, false);
+        squirrel.poll(SquirrelMode::Hover, true, false, now, false);
         let visit = now + Duration::from_millis(500);
-        assert!(squirrel.poll(SquirrelMode::Hover, true, false, visit, 4, false));
+        assert!(squirrel.poll(SquirrelMode::Hover, true, false, visit, false));
         let before_exit = visit + Duration::from_millis(5750);
-        squirrel.poll(SquirrelMode::Hover, false, true, before_exit, 4, false);
+        squirrel.poll(SquirrelMode::Hover, false, true, before_exit, false);
         let after_exit = visit + Duration::from_millis(6700);
         let hungry = squirrel.pose(Silhouette::Spruce, after_exit).unwrap();
         assert_eq!(hungry.mood, Mood::Hungry);
@@ -378,7 +648,7 @@ mod tests {
                 .pose(Silhouette::Spruce, after_exit + Duration::from_secs(1))
                 .is_none()
         );
-        squirrel.feed(after_exit, 5);
+        squirrel.feed(after_exit);
         let eating = squirrel
             .pose(Silhouette::Spruce, after_exit + Duration::from_millis(100))
             .unwrap();
@@ -395,7 +665,7 @@ mod tests {
             let mut previous = None;
             for i in 0..6 {
                 let visit = start + Duration::from_secs(i * 8);
-                squirrel.start(visit, mood, 1);
+                squirrel.start(visit, mood, None);
                 let first = squirrel.pose(Silhouette::Spruce, visit).unwrap().phrase;
                 assert!(first.is_some() && first != previous);
                 let later = squirrel
@@ -435,5 +705,27 @@ mod tests {
         assert!(!large.below && large.y + large.height < pet.top);
         assert!(large.x >= work.left && large.x + large.width <= work.right);
         assert!(large.title_size > small.title_size);
+    }
+
+    #[test]
+    fn built_in_sprites_use_all_three_routes_without_feeding_progress() {
+        let now = Instant::now();
+        let mut squirrel = Squirrel::default();
+        let ends: Vec<_> = (0..3)
+            .map(|step| {
+                let start = now + Duration::from_secs(step * 10);
+                squirrel.feed(start);
+                let leap = squirrel
+                    .pose(Silhouette::Spruce, start + Duration::from_millis(650))
+                    .unwrap();
+                assert!(matches!(leap.frame, 1 | 2));
+                let end = squirrel
+                    .pose(Silhouette::Spruce, start + Duration::from_secs(2))
+                    .unwrap();
+                assert_eq!(end.frame, 3);
+                end.foot
+            })
+            .collect();
+        assert_eq!(ends, [[0.69, 0.75], [0.29, 0.72], [0.67, 0.60]]);
     }
 }

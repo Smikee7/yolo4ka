@@ -2,10 +2,11 @@ use crate::model::{wide, wide_path};
 use image::{Pixel, Rgba, RgbaImage};
 use std::{
     env, fs, io,
-    mem::size_of,
+    mem::{size_of, transmute},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     slice,
+    sync::OnceLock,
 };
 use windows::Win32::{
     Foundation::HANDLE,
@@ -13,14 +14,54 @@ use windows::Win32::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
         CoTaskMemFree, CoUninitialize, IPersistFile,
     },
-    UI::Shell::{FOLDERID_Startup, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellLink},
+    UI::Shell::{
+        CLSID_ProgressDialog, FOLDERID_Startup, IProgressDialog, IShellLinkW, KF_FLAG_DEFAULT,
+        PROGDLG_NOTIME, SHGetKnownFolderPath, ShellLink,
+    },
 };
 use windows::core::{ComInterface, PCWSTR};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT, SIZE},
     Graphics::Gdi::*,
-    UI::{HiDpi::*, WindowsAndMessaging::*},
+    System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+    UI::{HiDpi::MDT_EFFECTIVE_DPI, WindowsAndMessaging::*},
 };
+
+type GetMonitorDpi = unsafe extern "system" fn(HMONITOR, i32, *mut u32, *mut u32) -> i32;
+
+fn monitor_dpi(handle: HMONITOR) -> u32 {
+    static GET_MONITOR_DPI: OnceLock<Option<GetMonitorDpi>> = OnceLock::new();
+    let get_dpi = GET_MONITOR_DPI.get_or_init(|| unsafe {
+        // Keep the system library loaded for the lifetime of the cached function pointer.
+        let module = LoadLibraryExW(
+            windows_sys::w!("shcore.dll"),
+            null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        if module.is_null() {
+            return None;
+        }
+        let address = GetProcAddress(module, c"GetDpiForMonitor".as_ptr().cast())?;
+        Some(transmute::<
+            unsafe extern "system" fn() -> isize,
+            GetMonitorDpi,
+        >(address))
+    });
+    if let Some(get_dpi) = get_dpi {
+        let mut x = 0;
+        let mut y = 0;
+        if unsafe { get_dpi(handle, MDT_EFFECTIVE_DPI, &mut x, &mut y) } >= 0 && x > 0 {
+            return x.max(96);
+        }
+    }
+    let dc = unsafe { GetDC(null_mut()) };
+    if dc.is_null() {
+        return 96;
+    }
+    let dpi = unsafe { GetDeviceCaps(dc, LOGPIXELSX as i32) };
+    unsafe { ReleaseDC(null_mut(), dc) };
+    dpi.max(96) as u32
+}
 
 #[derive(Clone)]
 pub struct Monitor {
@@ -31,6 +72,116 @@ pub struct Monitor {
     pub primary: bool,
 }
 
+struct ComApartment;
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+pub struct PackProgressDialog {
+    dialog: IProgressDialog,
+    _apartment: ComApartment,
+}
+
+impl PackProgressDialog {
+    pub fn open(owner: HWND, title: &str, description: &str) -> io::Result<Self> {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).map_err(io::Error::other)?;
+            let apartment = ComApartment;
+            let dialog: IProgressDialog =
+                CoCreateInstance(&CLSID_ProgressDialog, None, CLSCTX_INPROC_SERVER)
+                    .map_err(io::Error::other)?;
+            dialog
+                .SetTitle(PCWSTR(wide(title).as_ptr()))
+                .map_err(io::Error::other)?;
+            dialog
+                .SetLine(1, PCWSTR(wide(description).as_ptr()), false, None)
+                .map_err(io::Error::other)?;
+            dialog
+                .SetCancelMsg(PCWSTR(wide("Останавливаем установку…").as_ptr()), None)
+                .map_err(io::Error::other)?;
+            dialog
+                .StartProgressDialog(
+                    windows::Win32::Foundation::HWND(owner as isize),
+                    None,
+                    PROGDLG_NOTIME,
+                    None,
+                )
+                .map_err(io::Error::other)?;
+            Ok(Self {
+                dialog,
+                _apartment: apartment,
+            })
+        }
+    }
+
+    pub fn update(&self, received: usize, total: usize) {
+        let line = if received == total {
+            "Проверяем и устанавливаем пак…".to_owned()
+        } else {
+            let mib = (1024 * 1024) as f64;
+            format!(
+                "{:.1} из {:.1} МиБ",
+                received as f64 / mib,
+                total as f64 / mib
+            )
+        };
+        unsafe {
+            let _ = self.dialog.SetProgress64(received as u64, total as u64);
+            let _ = self
+                .dialog
+                .SetLine(2, PCWSTR(wide(&line).as_ptr()), false, None);
+        }
+    }
+
+    pub fn cancelled(&self) -> bool {
+        unsafe { self.dialog.HasUserCancelled().as_bool() }
+    }
+}
+
+impl Drop for PackProgressDialog {
+    fn drop(&mut self) {
+        let _ = unsafe { self.dialog.StopProgressDialog() };
+    }
+}
+
+pub fn pick_pack_file(owner: HWND) -> io::Result<Option<PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+
+    let mut filename = vec![0u16; 32_768];
+    let filter: Vec<u16> = "Паки белочки (*.pack)\0*.pack\0\0".encode_utf16().collect();
+    let title = wide("Выберите скачанный пак «Лесные визиты»");
+    let mut request = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: filename.as_mut_ptr(),
+        nMaxFile: filename.len() as u32,
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+        ..Default::default()
+    };
+    if unsafe { GetOpenFileNameW(&mut request) } != 0 {
+        let length = filename
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(filename.len());
+        return Ok(Some(PathBuf::from(OsString::from_wide(
+            &filename[..length],
+        ))));
+    }
+    let error = unsafe { CommDlgExtendedError() };
+    if error != 0 {
+        return Err(io::Error::other(format!(
+            "Ошибка выбора файла (0x{error:04x})."
+        )));
+    }
+    Ok(None)
+}
+
 impl Monitor {
     fn from_handle(handle: HMONITOR) -> Option<Self> {
         let mut info = MONITORINFOEXW::default();
@@ -38,9 +189,6 @@ impl Monitor {
         if unsafe { GetMonitorInfoW(handle, &mut info.monitorInfo) } == 0 {
             return None;
         }
-        let mut x = 96;
-        let mut y = 96;
-        unsafe { GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut x, &mut y) };
         let length = info
             .szDevice
             .iter()
@@ -50,7 +198,7 @@ impl Monitor {
             name: String::from_utf16_lossy(&info.szDevice[..length]),
             work: info.monitorInfo.rcWork,
             screen: info.monitorInfo.rcMonitor,
-            dpi: x.max(96),
+            dpi: monitor_dpi(handle),
             primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
         })
     }
@@ -177,7 +325,13 @@ impl Surface {
     }
 
     pub fn load(&mut self, image: &RgbaImage) {
-        for (target, source) in self.pixels().chunks_exact_mut(4).zip(image.pixels()) {
+        for (target, source) in self
+            .pixels()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(image.pixels())
+        {
             let [r, g, b, a] = source.0;
             let alpha = u16::from(a);
             let premul = |c| ((u16::from(c) * alpha + 127) / 255) as u8;
@@ -358,7 +512,7 @@ pub fn text(
         SelectObject(mask.dc, previous);
         DeleteObject(face);
     }
-    for (index, pixel) in mask.pixels().chunks_exact(4).enumerate() {
+    for (index, pixel) in mask.pixels().as_chunks::<4>().0.iter().enumerate() {
         if pixel[0] == 0 {
             continue;
         }
@@ -422,6 +576,12 @@ pub fn control_text(window: HWND) -> String {
     let mut buffer = vec![0_u16; length as usize + 1];
     let copied = unsafe { GetWindowTextW(window, buffer.as_mut_ptr(), length + 1) }.max(0);
     String::from_utf16_lossy(&buffer[..copied as usize])
+}
+
+pub unsafe fn set_window_long_ptr(window: HWND, index: WINDOW_LONG_PTR_INDEX, value: isize) {
+    #[cfg(target_pointer_width = "32")]
+    let value = value as i32;
+    unsafe { SetWindowLongPtrW(window, index, value) };
 }
 
 #[cfg(test)]

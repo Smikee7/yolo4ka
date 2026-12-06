@@ -4,7 +4,7 @@ use std::{
     env,
     ffi::{OsStr, c_void},
     fmt, fs,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{self, Child, Command, Stdio},
@@ -20,7 +20,10 @@ use windows_sys::Win32::{
     },
     Networking::WinHttp::*,
     Security::Cryptography::{
-        BCRYPT_SHA256_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, BCryptHash,
+        BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALGORITHM,
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptCloseAlgorithmProvider, BCryptCreateHash,
+        BCryptDestroyHash, BCryptFinishHash, BCryptGenRandom, BCryptHashData,
+        BCryptOpenAlgorithmProvider,
     },
     Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -37,12 +40,17 @@ const API_HOST: &str = "api.github.com";
 const REPOSITORY: &str = "Smikee7/yolo4ka";
 const RELEASES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
 pub const RELEASE_PAGE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest");
-const CHECKSUM_LINK: &str = concat!(
-    env!("CARGO_PKG_REPOSITORY"),
-    "/releases/latest/download/elochka.exe.sha256"
-);
 const VERSIONED_DOWNLOAD: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/download/v");
-const ASSET: &str = "elochka.exe";
+const ASSET: &str = if cfg!(target_arch = "x86") {
+    "elochka-x86.exe"
+} else {
+    "elochka.exe"
+};
+const PE_MACHINE: u16 = if cfg!(target_arch = "x86") {
+    0x014c
+} else {
+    0x8664
+};
 const MAX_ASSET: u32 = 32 * 1024 * 1024;
 const CHECK_INTERVAL: i64 = 24 * 60 * 60;
 const LOCK: &str = "Local\\Elochka.Updating";
@@ -142,7 +150,9 @@ pub enum Work {
     Installed(io::Result<()>),
 }
 
-pub fn start(job: impl FnOnce() -> Work + Send + 'static) -> io::Result<Receiver<Work>> {
+pub fn start<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<Receiver<T>> {
     let (send, result) = mpsc::channel();
     thread::Builder::new()
         .name("elochka-update".into())
@@ -187,12 +197,13 @@ fn check_version(current: Version) -> io::Result<Option<Release>> {
 
 fn check_public_release(current: Version) -> io::Result<Option<Release>> {
     let session = http_session()?;
-    let response = match send_request(&session, CHECKSUM_LINK, "HEAD", false) {
+    let checksum_link = format!("{RELEASES}/latest/download/{ASSET}.sha256");
+    let response = match send_request(&session, &checksum_link, "HEAD", false) {
         Ok(response) if (502..=504).contains(&response.status) => {
             drop(response);
-            send_request(&session, CHECKSUM_LINK, "HEAD", false)?
+            send_request(&session, &checksum_link, "HEAD", false)?
         }
-        Err(error) if retryable(&error) => send_request(&session, CHECKSUM_LINK, "HEAD", false)?,
+        Err(error) if retryable(&error) => send_request(&session, &checksum_link, "HEAD", false)?,
         result => result?,
     };
     if !is_redirect(response.status) {
@@ -217,6 +228,7 @@ fn check_public_release(current: Version) -> io::Result<Option<Release>> {
 }
 
 fn parse_checksum_location(location: &str) -> io::Result<Version> {
+    let suffix = format!("/{ASSET}.sha256");
     let prefix = VERSIONED_DOWNLOAD
         .strip_prefix("https://github.com")
         .expect("GitHub download path");
@@ -224,17 +236,21 @@ fn parse_checksum_location(location: &str) -> io::Result<Version> {
         .strip_prefix("https://github.com")
         .unwrap_or(location)
         .strip_prefix(prefix)
-        .and_then(|tail| tail.strip_suffix("/elochka.exe.sha256"))
+        .and_then(|tail| tail.strip_suffix(&suffix))
         .and_then(Version::parse)
         .ok_or_else(|| problem("GitHub не указал подходящий тег файла обновления."))
 }
 
 fn parse_checksum(bytes: &[u8]) -> io::Result<[u8; 32]> {
+    parse_asset_checksum(bytes, ASSET)
+}
+
+fn parse_asset_checksum(bytes: &[u8], asset: &str) -> io::Result<[u8; 32]> {
     let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
     let mut tokens = text.split_whitespace();
     let digest = tokens.next().and_then(decode_digest);
     digest
-        .filter(|_| tokens.next() == Some(ASSET) && tokens.next().is_none())
+        .filter(|_| tokens.next() == Some(asset) && tokens.next().is_none())
         .ok_or_else(|| problem("Контрольная сумма релиза GitHub имеет неверный формат."))
 }
 
@@ -259,7 +275,7 @@ fn parse_release(bytes: &[u8], current: Version) -> io::Result<Option<Release>> 
                 && asset.state == "uploaded"
                 && (1..=MAX_ASSET).contains(&asset.size)
         })
-        .ok_or_else(|| problem("В релизе GitHub нет подходящего elochka.exe."))?;
+        .ok_or_else(|| problem(&format!("В релизе GitHub отсутствует файл {ASSET}.")))?;
     let digest = asset
         .digest
         .as_deref()
@@ -300,23 +316,29 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 fn verify(bytes: &[u8], expected_digest: [u8; 32]) -> io::Result<()> {
-    let mut digest = [0; 32];
-    let status = unsafe {
-        BCryptHash(
-            BCRYPT_SHA256_ALG_HANDLE,
-            null(),
-            0,
-            bytes.as_ptr(),
-            bytes.len() as u32,
-            digest.as_mut_ptr(),
-            digest.len() as u32,
-        )
-    };
-    if status != 0 {
-        return Err(problem("Windows не смогла вычислить SHA-256."));
+    verify_stream(bytes, expected_digest)
+}
+
+fn executable_machine(bytes: &[u8]) -> Option<u16> {
+    if bytes.get(..2)? != b"MZ" {
+        return None;
     }
-    if digest != expected_digest {
-        return Err(problem("Контрольная сумма файла обновления не совпала."));
+    let offset = u32::from_le_bytes(bytes.get(60..64)?.try_into().ok()?) as usize;
+    let header = bytes.get(offset..)?.get(..26)?;
+    if offset < 64 || &header[..4] != b"PE\0\0" {
+        return None;
+    }
+    let machine = u16::from_le_bytes(header[4..6].try_into().ok()?);
+    let optional = u16::from_le_bytes(header[24..26].try_into().ok()?);
+    matches!((machine, optional), (0x014c, 0x010b) | (0x8664, 0x020b)).then_some(machine)
+}
+
+fn verify_executable(bytes: &[u8], expected_digest: [u8; 32]) -> io::Result<()> {
+    verify(bytes, expected_digest)?;
+    if executable_machine(bytes) != Some(PE_MACHINE) {
+        return Err(problem(
+            "Архитектура файла обновления не подходит этой сборке.",
+        ));
     }
     Ok(())
 }
@@ -376,15 +398,24 @@ fn https_target(url: &str, metadata: bool) -> io::Result<(&str, &str)> {
 
 fn http_session() -> io::Result<HttpHandle> {
     let agent = wide(concat!("Elochka/", env!("CARGO_PKG_VERSION")));
-    let session = HttpHandle::new(unsafe {
-        WinHttpOpen(
-            agent.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            null(),
-            null(),
-            0,
-        )
-    })?;
+    let open =
+        |access| HttpHandle::new(unsafe { WinHttpOpen(agent.as_ptr(), access, null(), null(), 0) });
+    let session = match open(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY) {
+        Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
+            let session = open(WINHTTP_ACCESS_TYPE_DEFAULT_PROXY)?;
+            let protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            win32(unsafe {
+                WinHttpSetOption(
+                    session.0,
+                    WINHTTP_OPTION_SECURE_PROTOCOLS,
+                    (&raw const protocols).cast(),
+                    size_of_val(&protocols) as u32,
+                )
+            })?;
+            session
+        }
+        result => result?,
+    };
     win32(unsafe { WinHttpSetTimeouts(session.0, 10_000, 12_000, 12_000, 18_000) })?;
     Ok(session)
 }
@@ -462,13 +493,33 @@ fn is_redirect(status: u32) -> bool {
 }
 
 fn http_get(url: &str, limit: usize, metadata: bool) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    http_get_into(
+        url,
+        limit,
+        metadata,
+        Duration::from_secs(65),
+        &mut bytes,
+        |_| Ok(()),
+    )?;
+    Ok(bytes)
+}
+
+fn http_get_into(
+    url: &str,
+    limit: usize,
+    metadata: bool,
+    timeout: Duration,
+    output: &mut impl Write,
+    progress: impl FnMut(usize) -> io::Result<()>,
+) -> io::Result<usize> {
     let session = http_session()?;
-    let deadline = Instant::now() + Duration::from_secs(65);
+    let deadline = Instant::now() + timeout;
     let mut url = url.to_owned();
     for _ in 0..4 {
         let response = send_request(&session, &url, "GET", metadata)?;
         if response.status == 200 {
-            return read_response(&response.request, limit, deadline);
+            return read_response(&response.request, limit, deadline, output, progress);
         }
         if !metadata && is_redirect(response.status) {
             url = redirect(&response.request)?;
@@ -502,10 +553,17 @@ fn redirect(request: &HttpHandle) -> io::Result<String> {
     String::from_utf16(&value[..end]).map_err(io::Error::other)
 }
 
-fn read_response(request: &HttpHandle, limit: usize, deadline: Instant) -> io::Result<Vec<u8>> {
-    let mut response = Vec::new();
+fn read_response(
+    request: &HttpHandle,
+    limit: usize,
+    deadline: Instant,
+    output: &mut impl Write,
+    mut progress: impl FnMut(usize) -> io::Result<()>,
+) -> io::Result<usize> {
+    let mut total = 0;
     let mut buffer = [0u8; 32 * 1024];
     while Instant::now() < deadline {
+        progress(total)?;
         let mut read = 0;
         win32(unsafe {
             WinHttpReadData(
@@ -516,12 +574,13 @@ fn read_response(request: &HttpHandle, limit: usize, deadline: Instant) -> io::R
             )
         })?;
         if read == 0 {
-            return Ok(response);
+            return Ok(total);
         }
-        if response.len() + read as usize > limit {
+        total += read as usize;
+        if total > limit {
             return Err(problem("Файл обновления превышает ожидаемый размер."));
         }
-        response.extend_from_slice(&buffer[..read as usize]);
+        output.write_all(&buffer[..read as usize])?;
     }
     Err(problem("Истекло время загрузки обновления."))
 }
@@ -633,8 +692,107 @@ pub fn install(release: Release) -> io::Result<()> {
     if bytes.is_empty() || release.size != 0 && bytes.len() != release.size as usize {
         return Err(problem("Не удалось скачать файл обновления целиком."));
     }
-    verify(&bytes, release.digest)?;
+    verify_executable(&bytes, release.digest)?;
     stage_and_launch(&bytes, release.digest)
+}
+
+pub fn download_companion(
+    asset: &str,
+    size: usize,
+    expected_sha256: &str,
+    output: &mut fs::File,
+    progress: impl FnMut(usize) -> io::Result<()>,
+) -> io::Result<()> {
+    let url = format!("{RELEASES}/download/v{}/{asset}", Version::current());
+    let checksum = http_get(&format!("{url}.sha256"), 1024, false)?;
+    let digest = parse_asset_checksum(&checksum, asset)?;
+    if Some(digest) != decode_digest(expected_sha256) {
+        return Err(problem(
+            "Эта версия пакета не подходит для установленной «Ёлочки».",
+        ));
+    }
+    let received = http_get_into(
+        &url,
+        size,
+        false,
+        Duration::from_secs(900),
+        output,
+        progress,
+    )?;
+    if received != size {
+        return Err(problem("Не удалось скачать пакет анимаций целиком."));
+    }
+    Ok(())
+}
+
+pub fn verify_companion(output: &mut fs::File, expected_sha256: &str) -> io::Result<()> {
+    output.rewind()?;
+    let expected = decode_digest(expected_sha256)
+        .ok_or_else(|| problem("Неверная контрольная сумма пакета."))?;
+    verify_stream(output, expected)
+}
+
+struct StreamHash {
+    algorithm: BCRYPT_ALG_HANDLE,
+    hash: BCRYPT_HASH_HANDLE,
+}
+
+impl Drop for StreamHash {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hash.is_null() {
+                BCryptDestroyHash(self.hash);
+            }
+            if !self.algorithm.is_null() {
+                BCryptCloseAlgorithmProvider(self.algorithm, 0);
+            }
+        }
+    }
+}
+
+fn verify_stream(mut input: impl Read, expected: [u8; 32]) -> io::Result<()> {
+    let mut state = StreamHash {
+        algorithm: null_mut(),
+        hash: null_mut(),
+    };
+    let check = |status| {
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(problem("Windows не смогла вычислить SHA-256."))
+        }
+    };
+    unsafe {
+        check(BCryptOpenAlgorithmProvider(
+            &mut state.algorithm,
+            BCRYPT_SHA256_ALGORITHM,
+            null(),
+            0,
+        ))?;
+        check(BCryptCreateHash(
+            state.algorithm,
+            &mut state.hash,
+            null_mut(),
+            0,
+            null(),
+            0,
+            0,
+        ))?;
+    }
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        check(unsafe { BCryptHashData(state.hash, buffer.as_ptr(), read as u32, 0) })?;
+    }
+    let mut actual = [0; 32];
+    check(unsafe { BCryptFinishHash(state.hash, actual.as_mut_ptr(), actual.len() as u32, 0) })?;
+    if actual != expected {
+        return Err(problem("Контрольная сумма файла не совпала."));
+    }
+    Ok(())
 }
 
 fn download(release: Release, limit: u32) -> io::Result<Vec<u8>> {
@@ -773,7 +931,7 @@ fn apply(exe: &Path, pid: u32, digest: [u8; 32]) -> io::Result<()> {
     if bytes.len() > MAX_ASSET as usize {
         return Err(problem("Файл обновления превышает допустимый размер."));
     }
-    verify(&bytes, digest)?;
+    verify_executable(&bytes, digest)?;
     fs::copy(exe, &backup)?;
     ready()?;
     let result = finish_install(exe, folder, &payload, &backup, pid);
@@ -904,11 +1062,11 @@ mod tests {
             "draft": false,
             "prerelease": false,
             "assets": [{
-                "name": "elochka.exe",
+                "name": ASSET,
                 "state": "uploaded",
                 "size": 3,
                 "digest": format!("sha256:{HASH}"),
-                "browser_download_url": format!("{RELEASES}/download/v0.5.10/elochka.exe")
+                "browser_download_url": format!("{RELEASES}/download/v0.5.10/{ASSET}")
             }]
         })
     }
@@ -956,33 +1114,98 @@ mod tests {
     }
 
     #[test]
+    fn companion_hash_can_be_checked_across_multiple_reads() {
+        let data = vec![b'a'; 1_000_000];
+        let digest =
+            decode_digest("cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+                .unwrap();
+        verify_stream(data.as_slice(), digest).unwrap();
+        assert!(verify_stream(&data[..data.len() - 1], digest).is_err());
+    }
+
+    #[test]
+    fn updater_requires_the_running_architecture() {
+        let current = fs::read(env::current_exe().unwrap()).unwrap();
+        assert_eq!(executable_machine(&current), Some(PE_MACHINE));
+        assert_eq!(executable_machine(b"MZ"), None);
+        let checksum = [0; 32];
+        assert!(verify_executable(&current, checksum).is_err());
+        let mut other = current;
+        let header = u32::from_le_bytes(other[60..64].try_into().unwrap()) as usize;
+        let (machine, magic) = if PE_MACHINE == 0x014c {
+            (0x8664_u16, 0x020b_u16)
+        } else {
+            (0x014c, 0x010b)
+        };
+        other[header + 4..header + 6].copy_from_slice(&machine.to_le_bytes());
+        other[header + 24..header + 26].copy_from_slice(&magic.to_le_bytes());
+        assert_eq!(executable_machine(&other), Some(machine));
+        let mut hash = [0; 32];
+        let mut state = StreamHash {
+            algorithm: null_mut(),
+            hash: null_mut(),
+        };
+        unsafe {
+            assert_eq!(
+                BCryptOpenAlgorithmProvider(
+                    &mut state.algorithm,
+                    BCRYPT_SHA256_ALGORITHM,
+                    null(),
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                BCryptCreateHash(
+                    state.algorithm,
+                    &mut state.hash,
+                    null_mut(),
+                    0,
+                    null(),
+                    0,
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                BCryptHashData(state.hash, other.as_ptr(), other.len() as u32, 0),
+                0
+            );
+            assert_eq!(
+                BCryptFinishHash(state.hash, hash.as_mut_ptr(), hash.len() as u32, 0),
+                0
+            );
+        }
+        assert!(verify_executable(&other, hash).is_err());
+    }
+
+    #[test]
     fn public_release_fallback_requires_the_project_tag_and_asset_checksum() {
         assert_eq!(
-            parse_checksum_location(&format!("{VERSIONED_DOWNLOAD}0.5.10/elochka.exe.sha256"))
-                .unwrap(),
+            parse_checksum_location(&format!("{VERSIONED_DOWNLOAD}0.5.10/{ASSET}.sha256")).unwrap(),
             Version(0, 5, 10)
         );
         assert_eq!(
-            parse_checksum_location(
-                "/Smikee7/yolo4ka/releases/download/v0.5.10/elochka.exe.sha256"
-            )
+            parse_checksum_location(&format!(
+                "/Smikee7/yolo4ka/releases/download/v0.5.10/{ASSET}.sha256"
+            ))
             .unwrap(),
             Version(0, 5, 10)
         );
         assert!(
-            parse_checksum_location(
-                "https://invalid.test/Smikee7/yolo4ka/releases/download/v0.5.10/elochka.exe.sha256"
-            )
+            parse_checksum_location(&format!(
+                "https://invalid.test/Smikee7/yolo4ka/releases/download/v0.5.10/{ASSET}.sha256"
+            ))
             .is_err()
         );
         assert!(
-            parse_checksum_location(
-                "/Smikee7/yolo4ka/releases/download/v0.5.10-beta/elochka.exe.sha256"
-            )
+            parse_checksum_location(&format!(
+                "/Smikee7/yolo4ka/releases/download/v0.5.10-beta/{ASSET}.sha256"
+            ))
             .is_err()
         );
         assert_eq!(
-            parse_checksum(format!("{HASH}  elochka.exe\r\n").as_bytes()).unwrap(),
+            parse_checksum(format!("{HASH}  {ASSET}\r\n").as_bytes()).unwrap(),
             decode_digest(HASH).unwrap()
         );
         assert!(parse_checksum(format!("{HASH}  other.exe\n").as_bytes()).is_err());
