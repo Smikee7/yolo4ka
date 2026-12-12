@@ -1,0 +1,31 @@
+// Native dialog units, sized by Windows from the font. No recipient data here.
+// WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER | DS_MODALFRAME | DS_SETFONT
+201 DIALOGEX 0, 0, 252, 100
+STYLE 0x80C808C0
+CAPTION "О программе «Ёлочка»"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "", 10, 12, 10, 228, 56
+    DEFPUSHBUTTON   "Закрыть", 1, 180, 72, 60, 17
+    PUSHBUTTON      "Сказать спасибо автору", 11, 12, 72, 120, 17
+END
+
+// Each EDITTEXT is read-only (ES_READONLY | ES_AUTOHSCROLL) and tab-accessible.
+202 DIALOGEX 0, 0, 264, 180
+STYLE 0x80C808C0
+CAPTION "Поддержать автора «Ёлочки»"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "", 10, 12, 9, 240, 21
+    LTEXT           "ВТБ · Мир", 40, 12, 34, 240, 11
+    EDITTEXT        20, 12, 46, 160, 16, 0x0880
+    PUSHBUTTON      "Копировать", 30, 180, 45, 72, 17
+    LTEXT           "Сбер · Visa", 41, 12, 69, 240, 11
+    EDITTEXT        21, 12, 81, 160, 16, 0x0880
+    PUSHBUTTON      "Копировать", 31, 180, 80, 72, 17
+    LTEXT           "Freedom Bank (Казахстан) · Mastercard", 42, 12, 104, 240, 11
+    EDITTEXT        22, 12, 116, 160, 16, 0x0880
+    PUSHBUTTON      "Копировать", 32, 180, 115, 72, 17
+    LTEXT           "Доступность перевода уточняйте в своём банке.", 43, 12, 139, 240, 12
+    DEFPUSHBUTTON   "Закрыть", 1, 192, 154, 60, 17
+END
