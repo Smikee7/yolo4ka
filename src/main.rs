@@ -8,6 +8,7 @@ mod packed_squirrel;
 mod platform;
 mod snow;
 mod squirrel;
+mod support;
 mod updates;
 
 use art::Assets;
@@ -433,6 +434,9 @@ impl App {
                     Err(io::Error::last_os_error().into())
                 };
             }
+            if support::handle_message(&message) {
+                continue;
+            }
             let editor = with_app(|app| app.editor.as_ref().map(|editor| editor.window)).flatten();
             if editor.is_some_and(|window| unsafe { IsDialogMessageW(window, &message) } != 0) {
                 continue;
@@ -545,64 +549,11 @@ impl App {
         if !self.settings.plaque {
             return;
         }
-        let retro = self.settings.theme == Theme::Retro;
-        let (x, y, width, height) = {
-            let image = &mut tree.image;
-            let (x, y, width, height) = art::plaque(image, retro);
-            let edge = height / 5 + (height / 8).max(1) + 2;
-            let inset = (height / 14).max(2);
-            let title_h = height * 38 / 100;
-            let gap = (height / 21).max(1);
-            let bounds = |top, bottom| RECT {
-                left: x + edge,
-                right: x + width - edge,
-                top,
-                bottom,
-            };
-            let draw = |image: &mut RgbaImage, value: &str, area, face, maximum, color, bold| {
-                let size = platform::fit_font_size(value, area, face, maximum, bold);
-                text(image, value, area, face, size, color, bold);
-            };
-            let value = countdown(now, self.settings.detailed);
-            let face = if retro { "Consolas" } else { "Cambria" };
-            if value.starts_with('С') {
-                draw(
-                    image,
-                    &value,
-                    bounds(y + inset, y + height - inset),
-                    face,
-                    (height * 40 / 100).max(9),
-                    [255, 238, 196, 255],
-                    true,
-                );
-            } else {
-                let row_end = y + inset + title_h;
-                draw(
-                    image,
-                    "До Нового года",
-                    bounds(y + inset, row_end),
-                    "Segoe UI",
-                    (height * 30 / 100).max(9),
-                    [255, 229, 183, 255],
-                    true,
-                );
-                draw(
-                    image,
-                    &value,
-                    bounds(row_end + gap, y + height - inset),
-                    face,
-                    (height * 47 / 100).max(10),
-                    [255, 240, 200, 255],
-                    true,
-                );
-            }
-            (x, y, width, height)
-        };
-        let _ = (x, y, width, height);
-        let mask = tree
-            .ornament_mask
-            .get_or_insert_with(|| image::GrayImage::new(tree.image.width(), tree.image.height()));
-        art::mask_plaque(mask, retro);
+        art::plaque(
+            tree,
+            self.settings.theme == Theme::Retro,
+            &countdown(now, self.settings.detailed),
+        );
     }
 
     fn tree_size(&self) -> (i32, i32) {
@@ -681,10 +632,10 @@ impl App {
                 .is_some_and(|tree| tree.reward_phase != motion);
         if needs_base || motion_changed {
             let mut decorated = self.assets.compose_animated(
-                width as u32,
-                height as u32,
+                (width as u32, height as u32),
                 self.settings.theme,
                 self.settings.design(),
+                self.settings.plaque,
                 motion,
             );
             self.decorate(&mut decorated, now);
@@ -728,9 +679,9 @@ impl App {
         {
             let patch = pack.decode(visit);
             let mut visit = self.assets.compose_visit(
-                width as u32,
-                height as u32,
+                (width as u32, height as u32),
                 design,
+                self.settings.plaque,
                 patch,
                 visit.fade,
                 motion,
@@ -1996,6 +1947,7 @@ impl App {
                 self.quiet_until =
                     (!self.quiet()).then(|| Instant::now() + Duration::from_secs(3600))
             }
+            MENU_ABOUT if support::show_about() => {}
             MENU_ABOUT => unsafe {
                 MessageBoxW(
                     self.window,

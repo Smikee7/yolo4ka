@@ -12,7 +12,7 @@ use crate::{
     register,
     snow::Snowfall,
     squirrel::Reward,
-    with_app,
+    support, with_app,
 };
 use chrono::Local;
 use image::{Rgba, RgbaImage};
@@ -123,6 +123,9 @@ const LOOK_SCROLL: u32 = 191;
 const DESKTOP_HELP: u32 = 192;
 const QUICK_EDIT: u32 = 193;
 const TOY_EMPTY: u32 = 194;
+const QUICK_SQUIRREL: u32 = 195;
+const SUPPORT: u32 = 196;
+const SUPPORT_NOTE: u32 = 197;
 const LOOK_FIRST: u32 = 200;
 const TOY_FIRST: u32 = 400;
 const MODE_FIRST: u32 = 300;
@@ -162,6 +165,34 @@ const WINDOW_H: i32 = 748;
 const LOOKS_VISIBLE: usize = 5;
 const LOOK_TOP: i32 = 112;
 const LOOK_STEP: i32 = 76;
+
+fn installed_pack_hint(compatible: bool, mode: SquirrelMode) -> String {
+    if !compatible {
+        "Пак для классической ели".to_owned()
+    } else if mode == SquirrelMode::Off {
+        "Пак установлен. Включите белочку".to_owned()
+    } else {
+        format!("{} · Установлен", crate::long_visits::NAME)
+    }
+}
+
+#[test]
+fn installed_pack_points_to_the_missing_prerequisite() {
+    assert_eq!(
+        installed_pack_hint(true, SquirrelMode::Off),
+        "Пак установлен. Включите белочку"
+    );
+    for mode in SquirrelMode::ALL {
+        assert_eq!(installed_pack_hint(false, mode), "Пак для классической ели");
+    }
+    for mode in [SquirrelMode::Hover, SquirrelMode::Rare] {
+        assert_eq!(
+            installed_pack_hint(true, mode),
+            "Лесные визиты · Установлен"
+        );
+    }
+}
+
 struct Palette {
     paper: u32,
     shelf: u32,
@@ -279,6 +310,7 @@ pub struct Editor {
     look_thumbs: Vec<Option<Surface>>,
     toy_thumbs: [Vec<Option<Surface>>; 2],
     firefly_thumb: Option<Surface>,
+    support_thumb: Option<Surface>,
     selected_look: Option<Look>,
     look_scroll: usize,
     look_wheel: i32,
@@ -391,6 +423,7 @@ pub fn open(app: &mut App) {
         look_thumbs: Vec::new(),
         toy_thumbs: [Vec::new(), Vec::new()],
         firefly_thumb: None,
+        support_thumb: None,
         selected_look: app.settings.current_builtin(),
         look_scroll: 0,
         look_wheel: 0,
@@ -589,6 +622,12 @@ impl Editor {
             QUICK_EDIT,
             "Украшать вручную",
             [852, 522, 257, 38],
+        );
+        self.tile(
+            QUICK_PAGE,
+            QUICK_SQUIRREL,
+            "Белочка и кормление",
+            [852, 570, 257, 38],
         );
         self.label(QUICK_LIBRARY, 0, "Мои наборы", [18, 514, 195, 24]);
         self.combo(QUICK_LIBRARY, SAVED_QUICK, [18, 545, 196, 190], &[]);
@@ -880,6 +919,16 @@ impl Editor {
         );
         self.tile(p, APPLY, "Сохранить напоминания", [28, 545, 222, 37]);
         self.tile(p, TEST_REMINDER, "Показать выбранное", [625, 370, 215, 37]);
+        if support::enabled() {
+            self.label(
+                p,
+                0,
+                "Мне орешек уже дали. А автору на кофе?",
+                [733, 469, 376, 25],
+            );
+            self.label(p, SUPPORT_NOTE, support::CAPTION, [733, 498, 376, 48]);
+            self.tile(p, SUPPORT, support::ACTION, [733, 557, 215, 37]);
+        }
         self.update_monitors(&app.settings.monitor, &app.settings.reminder_screen);
     }
 
@@ -981,6 +1030,16 @@ impl Editor {
             fly_side,
             image::imageops::FilterType::Lanczos3,
         ));
+        if support::enabled() {
+            let edge = scale(88, self.dpi).max(1) as u32;
+            let sprite = assets.feeding_squirrel();
+            self.support_thumb = icon(image::imageops::resize(
+                sprite,
+                edge,
+                (sprite.height() * edge / sprite.width()).max(1),
+                image::imageops::FilterType::Lanczos3,
+            ));
+        }
         self.look_thumbs = Look::ALL
             .iter()
             .map(|(look, _, _)| {
@@ -1493,7 +1552,11 @@ impl Editor {
             EnableWindow(self.hwnd(FEED), i32::from(mode != SquirrelMode::Off));
         }
         self.sync_toy_catalog(app);
-        self.set_text(SQUIRREL_STATUS, &format!("Дней с угощениями — {days}"));
+        if mode == SquirrelMode::Off && days == 0 {
+            self.set_text(SQUIRREL_STATUS, "Выберите режим белочки");
+        } else {
+            self.set_text(SQUIRREL_STATUS, &format!("Дней с угощениями — {days}"));
+        }
         let next = Reward::next_after(days).map_or_else(
             || "Все подарки открыты".to_owned(),
             |reward| format!("{} · день {}", reward.name(), reward.day()),
@@ -1528,35 +1591,30 @@ impl Editor {
     }
 
     pub(crate) fn sync_squirrel_pack(&self, app: &App) {
-        let (detail, primary, primary_enabled, file_enabled) = match app.squirrel_pack_status() {
-            SquirrelPackStatus::Available => ("399 МиБ".to_owned(), "Скачать пак", true, true),
+        let name = crate::long_visits::NAME;
+        let (status, primary, primary_enabled, file_enabled) = match app.squirrel_pack_status() {
+            SquirrelPackStatus::Available => {
+                (format!("{name} · 399 МиБ"), "Скачать пак", true, true)
+            }
             SquirrelPackStatus::Transferring(percent) => {
                 let detail = if percent == 100 {
                     "Проверка…".to_owned()
                 } else {
                     format!("{percent}%")
                 };
-                (detail, "Установка…", false, false)
+                (format!("{name} · {detail}"), "Установка…", false, false)
             }
             SquirrelPackStatus::Installed {
                 compatible,
                 playable,
             } => (
-                if compatible {
-                    "Установлен"
-                } else {
-                    "Для классической ели"
-                }
-                .to_owned(),
+                installed_pack_hint(compatible, app.settings.squirrel),
                 "Показать визит",
                 playable,
                 true,
             ),
         };
-        self.set_text(
-            PACK_STATUS,
-            &format!("{} · {detail}", crate::long_visits::NAME),
-        );
+        self.set_text(PACK_STATUS, &status);
         self.set_text(PACK_PRIMARY, primary);
         unsafe {
             EnableWindow(self.hwnd(PACK_PRIMARY), i32::from(primary_enabled));
@@ -1901,10 +1959,10 @@ impl Editor {
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
         self.reward_phase = app.reward_phase();
         let mut base = app.assets.compose_animated(
-            width as u32,
-            height as u32,
+            (width as u32, height as u32),
             app.settings.theme,
             app.settings.design(),
+            app.settings.plaque,
             self.reward_phase,
         );
         app.decorate(&mut base, Local::now());
@@ -1935,10 +1993,13 @@ impl Editor {
         let reward_phase = app.reward_phase();
         if self.reward_phase != reward_phase && self.preview.is_some() {
             let mut base = app.assets.compose_animated(
-                (tree.right - tree.left) as u32,
-                (tree.bottom - tree.top) as u32,
+                (
+                    (tree.right - tree.left) as u32,
+                    (tree.bottom - tree.top) as u32,
+                ),
                 app.settings.theme,
                 app.settings.design(),
+                app.settings.plaque,
                 reward_phase,
             );
             app.decorate(&mut base, Local::now());
@@ -2092,6 +2153,12 @@ impl Editor {
                 }
             } else {
                 Self::line(dc, &self.rect(586, 84, 587, 454), colors.palette.line);
+                if self.page == OFFICE_PAGE && support::enabled() {
+                    Self::line(dc, &self.rect(625, 444, 1109, 445), colors.palette.line);
+                    if let Some(thumb) = &self.support_thumb {
+                        thumb.paint(dc, scale(625, self.dpi), scale(478, self.dpi));
+                    }
+                }
             }
             Self::line(dc, &self.rect(0, 58, WINDOW_W, 59), colors.palette.line);
             Self::line(dc, &self.rect(0, 667, WINDOW_W, 668), colors.palette.line);
@@ -2908,9 +2975,13 @@ impl Editor {
                 self.status(app.settings_error.as_deref().unwrap_or(""));
                 return true;
             }
-            SHOW_QUICK | SHOW_DESIGN | QUICK_EDIT | SHOW_OFFICE => {
+            SHOW_QUICK | SHOW_DESIGN | QUICK_EDIT | QUICK_SQUIRREL | SHOW_OFFICE => {
                 self.cancel_strand();
                 self.sync_strands(app.settings.design());
+                if id == QUICK_SQUIRREL {
+                    self.pane = SCENE_PANE;
+                    self.sync_squirrel(app);
+                }
                 self.set_page(match id {
                     SHOW_QUICK => QUICK_PAGE,
                     SHOW_OFFICE => OFFICE_PAGE,
@@ -2925,6 +2996,9 @@ impl Editor {
                 }
                 self.sync_desktop(app);
                 self.sync_preview_timer(app);
+                if id == QUICK_SQUIRREL {
+                    unsafe { SetFocus(self.hwnd(SQUIRREL)) };
+                }
                 return true;
             }
             MOVE_TREE => {
@@ -3159,6 +3233,12 @@ impl Editor {
                         .map(|last| index.min(last));
                     self.sync_reminders();
                     self.status("");
+                }
+                return true;
+            }
+            SUPPORT if self.page == OFFICE_PAGE => {
+                if !support::show_cards() {
+                    self.status("Не удалось открыть окно поддержки.");
                 }
                 return true;
             }
@@ -3567,7 +3647,7 @@ unsafe extern "system" fn procedure(
                 };
                 SetBkColor(wparam as HDC, color);
                 let id = GetDlgCtrlID(lparam as HWND) as u32;
-                let ink = if matches!(id, DESKTOP_HELP | TOY_EMPTY) {
+                let ink = if matches!(id, DESKTOP_HELP | TOY_EMPTY | SUPPORT_NOTE) {
                     colors.palette.muted
                 } else {
                     colors.palette.ink

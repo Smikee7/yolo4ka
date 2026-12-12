@@ -10,7 +10,10 @@ use std::{
     f32::consts::{PI, TAU},
     sync::OnceLock,
 };
+mod countdown;
 mod reward_motion;
+mod stands;
+pub use countdown::{plaque, plaque_bounds};
 pub use reward_motion::{FRAME_MS as REWARD_FRAME_MS, phase as reward_phase};
 
 pub type Color = [u8; 4];
@@ -34,7 +37,7 @@ pub struct Assets {
     trees: [OnceCell<RgbaImage>; 2],
     squirrels: [OnceCell<RgbaImage>; 4],
     toppers: [OnceCell<RgbaImage>; Topper::ALL.len() - 2],
-    stands: [OnceCell<RgbaImage>; 3],
+    stands: [OnceCell<RgbaImage>; 5],
 }
 
 fn load_png(bytes: &[u8]) -> image::ImageResult<RgbaImage> {
@@ -158,6 +161,22 @@ impl Assets {
         imageops::resize(&middle, side, side, imageops::FilterType::Nearest)
     }
 
+    fn squirrel_sprite(&self, frame: usize) -> &RgbaImage {
+        self.squirrels[frame].get_or_init(|| {
+            let bytes: &[u8] = match frame {
+                1 => include_bytes!("../assets/squirrel/leap.png"),
+                2 => include_bytes!("../assets/squirrel/run.png"),
+                3 => include_bytes!("../assets/squirrel/feed.png"),
+                _ => include_bytes!("../assets/squirrel/peek.png"),
+            };
+            load_png(bytes).expect("embedded squirrel")
+        })
+    }
+
+    pub fn feeding_squirrel(&self) -> &RgbaImage {
+        self.squirrel_sprite(3)
+    }
+
     pub fn squirrel(
         &self,
         width: u32,
@@ -165,15 +184,7 @@ impl Assets {
         pose: crate::squirrel::Pose,
         theme: Theme,
     ) -> PositionedSprite {
-        let sprite = self.squirrels[pose.frame].get_or_init(|| {
-            let bytes: &[u8] = match pose.frame {
-                1 => include_bytes!("../assets/squirrel/leap.png"),
-                2 => include_bytes!("../assets/squirrel/run.png"),
-                3 => include_bytes!("../assets/squirrel/feed.png"),
-                _ => include_bytes!("../assets/squirrel/peek.png"),
-            };
-            load_png(bytes).expect("embedded squirrel")
-        });
+        let sprite = self.squirrel_sprite(pose.frame);
         let h = height as f32
             * if matches!(pose.frame, 1 | 2) {
                 0.086
@@ -219,39 +230,39 @@ impl Assets {
     }
 
     pub fn compose(&self, width: u32, height: u32, theme: Theme, design: &Design) -> TreeArt {
-        self.compose_animated(width, height, theme, design, None)
+        self.compose_animated((width, height), theme, design, false, None)
     }
 
     pub fn compose_animated(
         &self,
-        width: u32,
-        height: u32,
+        size: (u32, u32),
         theme: Theme,
         design: &Design,
+        plaque: bool,
         motion: Option<usize>,
     ) -> TreeArt {
-        self.compose_tree(width, height, theme, design, None, motion)
+        self.compose_tree(size, theme, design, plaque, None, motion)
     }
 
     pub fn compose_visit(
         &self,
-        width: u32,
-        height: u32,
+        size: (u32, u32),
         design: &Design,
+        plaque: bool,
         patch: Option<long_visits::Patch>,
         fade: u8,
         motion: Option<usize>,
     ) -> TreeArt {
         let decoded = patch.map(|patch| (patch, fade));
-        self.compose_tree(width, height, Theme::Classic, design, decoded, motion)
+        self.compose_tree(size, Theme::Classic, design, plaque, decoded, motion)
     }
 
     fn compose_tree(
         &self,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
         theme: Theme,
         design: &Design,
+        plaque: bool,
         visit: Option<(long_visits::Patch, u8)>,
         motion: Option<usize>,
     ) -> TreeArt {
@@ -302,24 +313,23 @@ impl Assets {
             }
         }
         let tree_x = (width - tree_width) / 2;
-        let custom_stand = matches!(design.stand, Stand::Basket | Stand::Burlap | Stand::ArtDeco);
-        if original && custom_stand {
-            for y in tree.height() * 93 / 100..tree.height() {
-                for x in tree.width() * 35 / 100..tree.width() * 65 / 100 {
-                    tree.put_pixel(x, y, Rgba([0; 4]));
-                }
-            }
+        if original && (plaque || design.stand != Stand::Original) {
+            stands::strip_cross(&mut tree, retro);
         }
         imageops::replace(&mut scene, &tree, i64::from(tree_x), i64::from(tree_y));
         let visit_mask = visit
             .map(|(patch, fade)| blend_visit_crown(&mut scene, patch, fade, design.dim_needles));
-        if custom_stand {
-            self.paint_stand(&mut scene, design.stand, retro);
-        } else if !original {
-            paint_cross(&mut scene);
+        // The countdown covers the whole stand except for a thin strip in
+        // its bottom margin. Don't draw a stray foot below the plaque.
+        if !plaque {
+            self.paint_stand(&mut scene, design, retro, tree_x, tree_width);
         }
         if design.presents {
-            paint_presents(&mut scene);
+            if retro {
+                paint_retro_presents(&mut scene, plaque);
+            } else {
+                paint_presents(&mut scene, plaque);
+            }
         }
         // Keep exact ornament coverage for the garland passes. Transparent holes
         // remain open, while even partially transparent ornament pixels block the lights.
@@ -361,14 +371,9 @@ impl Assets {
                             if py > y - fringe + point || py < tree_y as f32 {
                                 return None;
                             }
-                            let original = if visit_mask.is_some() {
-                                scene.get_pixel_checked(px as u32, py as u32)?
-                            } else {
-                                tree.get_pixel_checked(
-                                    (px as u32).checked_sub(tree_x)?,
-                                    (py as u32).checked_sub(tree_y)?,
-                                )?
-                            };
+                            // A low ornament must not restore the raw trunk through
+                            // the stand, even when no squirrel patch is active.
+                            let original = scene.get_pixel_checked(px as u32, py as u32)?;
                             (original[3] > 120 && original[1] > 42).then_some(original.0)
                         },
                     );
@@ -436,31 +441,6 @@ impl Assets {
             ornament_mask,
             actor_mask: visit_mask,
         }
-    }
-
-    fn paint_stand(&self, image: &mut RgbaImage, stand: Stand, retro: bool) {
-        let (index, bytes, span) = match stand {
-            Stand::Basket => (0, &include_bytes!("../assets/stand-wicker.png")[..], 0.30),
-            Stand::Burlap => (1, &include_bytes!("../assets/stand-linen.png")[..], 0.24),
-            Stand::ArtDeco => (2, &include_bytes!("../assets/stand-ceramic.png")[..], 0.39),
-            _ => return,
-        };
-        let sprite = self.stands[index].get_or_init(|| load_png(bytes).expect("embedded stand"));
-        let width = (image.width() as f32 * span).round().max(1.0) as u32;
-        let height = (width as f32 * sprite.height() as f32 / sprite.width() as f32)
-            .round()
-            .max(1.0) as u32;
-        let stand = if retro && width > 33 {
-            let sample_height = (height * 33 / width).max(1);
-            let sample =
-                imageops::resize(sprite, 33, sample_height, imageops::FilterType::Triangle);
-            imageops::resize(&sample, width, height, imageops::FilterType::Nearest)
-        } else {
-            imageops::resize(sprite, width, height, imageops::FilterType::Triangle)
-        };
-        let x = (i64::from(image.width()) - i64::from(width)) / 2;
-        let y = i64::from(image.height()) - i64::from(height) - 1;
-        imageops::overlay(image, &stand, x, y);
     }
 
     fn paint_topper(
@@ -872,28 +852,83 @@ fn line_points(a: (f32, f32), b: (f32, f32), mut paint: impl FnMut((f32, f32))) 
     }
 }
 
-fn paint_cross(image: &mut RgbaImage) {
-    let (w, h) = (image.width() as f32, image.height() as f32);
-    let x = w * 0.5;
-    for dx in [-0.13, 0.13] {
-        line(
-            image,
-            (x, h * 0.961),
-            (x + w * dx, h * 0.985),
-            h * 0.016,
-            [103, 63, 39, 255],
-        );
-        line(
-            image,
-            (x, h * 0.955),
-            (x + w * dx, h * 0.978),
-            h * 0.004,
-            [178, 120, 71, 255],
-        );
+// Cache the premultiplied source: resize must not mix a transparent pixel's
+// RGB into the edges of a tiny bow, willow strand or fabric fold.
+fn load_premultiplied(png: &[u8]) -> RgbaImage {
+    let mut sprite = load_png(png).expect("embedded sprite");
+    for pixel in sprite.pixels_mut() {
+        let a = pixel[3];
+        pixel.apply_without_alpha(|c| scale_alpha(c, a));
+    }
+    sprite
+}
+
+fn resize_premultiplied(
+    source: &impl GenericImageView<Pixel = Rgba<u8>>,
+    width: u32,
+    height: u32,
+) -> RgbaImage {
+    let mut sprite = imageops::resize(source, width, height, imageops::FilterType::Triangle);
+    // Both overlay and the stand's front/back compositor expect straight RGBA.
+    for pixel in sprite.pixels_mut() {
+        let a = u16::from(pixel[3]);
+        if a > 0 && a < 255 {
+            pixel.apply_without_alpha(|c| ((u16::from(c) * 255 + a / 2) / a).min(255) as u8);
+        }
+    }
+    sprite
+}
+
+fn gift_lane(image: &RgbaImage) -> u32 {
+    let (left, _, _, _) = plaque_bounds(image.width(), image.height());
+    let gap = ((image.width() as f32 * 0.007).round() as u32).max(1);
+    (left.max(0) as u32).saturating_sub(gap).max(1)
+}
+
+fn paint_presents(image: &mut RgbaImage, plaque: bool) {
+    static ATLAS: OnceLock<RgbaImage> = OnceLock::new();
+    let atlas = ATLAS.get_or_init(|| load_premultiplied(include_bytes!("../assets/presents.png")));
+    // Nestle against the stand, or fit in the margins of the actual countdown.
+    let cell = atlas.width() / 2;
+    let span = |fraction: f32| (image.width() as f32 * fraction).round() as u32;
+    let (inset, width) = if plaque {
+        (0, gift_lane(image))
+    } else {
+        (span(0.09), span(0.21).max(1))
+    };
+    let height = ((width * atlas.height() + cell / 2) / cell).max(1);
+    let y = i64::from(image.height()) - i64::from(height);
+    let right = i64::from(image.width()) - i64::from(width + inset);
+    for (column, x) in [(0, i64::from(inset)), (cell, right)] {
+        let pair = imageops::crop_imm(atlas, column, 0, cell, atlas.height());
+        let gifts = resize_premultiplied(&*pair, width, height);
+        imageops::overlay(image, &gifts, x, y);
     }
 }
 
-fn paint_presents(image: &mut RgbaImage) {
+#[test]
+fn both_present_pairs_stay_clear_of_the_countdown() {
+    use crate::model::{MAX_HEIGHT, MIN_HEIGHT, TREE_RATIO};
+    for height in [MIN_HEIGHT, 200, MAX_HEIGHT, 2 * MAX_HEIGHT] {
+        let width = (height as f32 * TREE_RATIO).round() as u32;
+        let (left, _, span, _) = plaque_bounds(width, height);
+        for paint in [paint_presents, paint_retro_presents] {
+            let mut gifts = RgbaImage::new(width, height);
+            paint(&mut gifts, true);
+            let mut visible = [false; 2];
+            for (x, y, pixel) in gifts.enumerate_pixels() {
+                if pixel[3] != 0 {
+                    assert!(!(left..left + span).contains(&(x as i32)));
+                    assert!(y > height * 8 / 10);
+                    visible[usize::from(x >= width / 2)] |= pixel[3] > 200;
+                }
+            }
+            assert_eq!(visible, [true; 2]);
+        }
+    }
+}
+
+fn paint_retro_presents(image: &mut RgbaImage, plaque: bool) {
     let (w, h) = (image.width() as f32, image.height() as f32);
     let gifts = [
         (0.165, 0.139, 0.079, 0.997, [143, 38, 53], [239, 185, 99]),
@@ -901,8 +936,16 @@ fn paint_presents(image: &mut RgbaImage) {
         (0.831, 0.134, 0.082, 0.998, [41, 98, 104], [223, 194, 118]),
         (0.904, 0.077, 0.054, 0.999, [156, 58, 68], [245, 196, 113]),
     ];
+    // The pixel-art pairs occupy 5–24% and 76–95% of the canvas. Fit those
+    // ranges into the countdown margins before rasterizing the box and bow.
+    let lane = plaque.then(|| gift_lane(image) as f32 / 0.19);
     for (cx, span, tall, foot, color, ribbon) in gifts {
-        let (x, y, rw, rh) = (w * cx, h * (foot - tall), w * span, h * tall);
+        let (x, rw) = match lane {
+            Some(scale) if cx < 0.5 => ((cx - 0.05) * scale, span * scale),
+            Some(scale) => (w - (0.95 - cx) * scale, span * scale),
+            None => (w * cx, w * span),
+        };
+        let (y, rh) = (h * (foot - tall), h * tall);
         let left = x - rw * 0.5;
         region(image, (left, y, left + rw, y + rh), |px, py| {
             let u = (px - left) / rw;
@@ -1448,74 +1491,6 @@ impl GarlandCanvas<'_> {
     }
 }
 
-pub fn plaque_bounds(width: u32, height: u32) -> (i32, i32, i32, i32) {
-    let height = height as f32;
-    let w = (height * 0.55) as i32;
-    let h = (height * 0.127).max(27.0) as i32;
-    let x = (width as i32 - w) / 2;
-    let y = height as i32 - h - (height * 0.022) as i32;
-    (x, y, w, h)
-}
-
-pub fn mask_plaque(mask: &mut GrayImage, retro: bool) {
-    let (x, y, w, h) = plaque_bounds(mask.width(), mask.height());
-    let corner = if retro { 2 } else { 4 };
-    let left = x.max(0) as u32;
-    let top = y.max(0) as u32;
-    let right = (x + w).clamp(0, mask.width() as i32) as u32;
-    let bottom = (y + h).clamp(0, mask.height() as i32) as u32;
-    for py in top..bottom {
-        for px in left..right {
-            let dx = (px as i32 - x).min(x + w - 1 - px as i32);
-            let dy = (py as i32 - y).min(y + h - 1 - py as i32);
-            if dx + dy >= corner {
-                mask[(px, py)] = image::Luma([255]);
-            }
-        }
-    }
-}
-
-pub fn plaque(image: &mut RgbaImage, retro: bool) -> (i32, i32, i32, i32) {
-    let (x, y, w, h) = plaque_bounds(image.width(), image.height());
-    region(
-        image,
-        (x as f32, y as f32, (x + w) as f32, (y + h) as f32),
-        |px, py| {
-            let dx = (px as i32 - x).min(x + w - 1 - px as i32);
-            let dy = (py as i32 - y).min(y + h - 1 - py as i32);
-            if dx + dy < if retro { 2 } else { 4 } {
-                return None;
-            }
-            let edge = dx.min(dy);
-            let t = (py - y as f32) / h as f32;
-            Some(match edge {
-                0 => [236, 185, 105, 255],
-                2 if !retro => [148, 93, 72, 255],
-                _ => [(104.0 - 34.0 * t) as u8, (38.0 - 12.0 * t) as u8, 42, 255],
-            })
-        },
-    );
-    for cx in [x + (h / 5).max(3), x + w - (h / 5).max(3)] {
-        let cy = y + h / 2;
-        let r = (h / 8).max(1);
-        line(
-            image,
-            ((cx - r) as f32, cy as f32),
-            ((cx + r) as f32, cy as f32),
-            1.0,
-            [247, 198, 117, 255],
-        );
-        line(
-            image,
-            (cx as f32, (cy - r) as f32),
-            (cx as f32, (cy + r) as f32),
-            1.0,
-            [247, 198, 117, 255],
-        );
-    }
-    (x, y, w, h)
-}
-
 pub fn resize_outline(image: &mut RgbaImage) {
     let (w, h) = (image.width() as i32, image.height() as i32);
     let color = [255, 223, 163, 240];
@@ -1651,9 +1626,11 @@ mod visit_tests {
         let mut overlap = false;
         let mut uncovered = false;
         let (width, height) = (384, 468);
-        let with_no_star = assets.compose_visit(width, height, &design, Some(patch()), 255, None);
+        let with_no_star =
+            assets.compose_visit((width, height), &design, false, Some(patch()), 255, None);
         design.topper = Topper::PolarStar;
-        let with_star = assets.compose_visit(width, height, &design, Some(patch()), 255, Some(4));
+        let with_star =
+            assets.compose_visit((width, height), &design, false, Some(patch()), 255, Some(4));
         let mut reference = with_no_star.image.clone();
         let [x, y] = design.topper_center();
         assets.paint_topper(
@@ -1725,7 +1702,8 @@ mod visit_tests {
             };
             for (w, h) in [(164, 200), (384, 468)] {
                 let normal = assets.compose(w, h, Theme::Classic, &design);
-                let first = assets.compose_visit(w, h, &design, pack.decode(frame(0)), 0, None);
+                let first =
+                    assets.compose_visit((w, h), &design, false, pack.decode(frame(0)), 0, None);
                 assert_eq!(normal.image, first.image);
 
                 let patch = pack.decode(frame(index)).unwrap();
@@ -1743,7 +1721,8 @@ mod visit_tests {
                         long_visits::PATCH_CANVAS_HEIGHT,
                     ),
                 );
-                let undecorated = assets.compose_visit(w, h, &design, Some(patch), 255, None);
+                let undecorated =
+                    assets.compose_visit((w, h), &design, false, Some(patch), 255, None);
                 for (x, y, pixel) in undecorated.image.enumerate_pixels() {
                     if !(left..right).contains(&x) || !(top..bottom).contains(&y) {
                         assert_eq!(*pixel, normal.image[(x, y)]);
@@ -1759,8 +1738,14 @@ mod visit_tests {
                     x as f32 / w as f32,
                     y as f32 / h as f32,
                 ));
-                let decorated =
-                    assets.compose_visit(w, h, &design, pack.decode(frame(index)), 255, None);
+                let decorated = assets.compose_visit(
+                    (w, h),
+                    &design,
+                    false,
+                    pack.decode(frame(index)),
+                    255,
+                    None,
+                );
                 assert_eq!(decorated.image[(x, y)], undecorated.image[(x, y)]);
                 assert_eq!(decorated.ornament_mask.as_ref().unwrap()[(x, y)][0], 255);
 
@@ -1795,14 +1780,16 @@ mod visit_tests {
             mode: None,
         });
         let (w, h) = (246, 300);
-        let mut image = RgbaImage::new(w, h);
-        plaque(&mut image, false);
-        let before = image.clone();
-        let mut mask = GrayImage::new(w, h);
-        mask_plaque(&mut mask, false);
+        let mut tree = TreeArt {
+            image: RgbaImage::new(w, h),
+            ornament_mask: None,
+            actor_mask: None,
+        };
+        plaque(&mut tree, false, "20 дней");
+        let before = tree.image.clone();
         glow(
-            &mut image,
-            Some(&mask),
+            &mut tree.image,
+            tree.ornament_mask.as_ref(),
             &design,
             Theme::Classic,
             None,
@@ -1813,7 +1800,7 @@ mod visit_tests {
         for y in (py as u32)..((py + ph) as u32) {
             for x in (px as u32)..((px + pw) as u32) {
                 assert_eq!(
-                    image[(x, y)],
+                    tree.image[(x, y)],
                     before[(x, y)],
                     "plaque pixel ({x}, {y}) modified"
                 );

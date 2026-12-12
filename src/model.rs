@@ -879,6 +879,10 @@ pub enum ReminderScreen {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    // On a failed read, automatic saves (including the update check) must
+    // not replace an unreadable or newer profile with default settings.
+    #[serde(skip)]
+    protected_source: Option<PathBuf>,
     pub version: u32,
     pub theme: Theme,
     pub designs: [Design; 2],
@@ -904,6 +908,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            protected_source: None,
             version: 2,
             theme: Theme::Classic,
             designs: [Design::default(), Design::preset(Look::Retro)],
@@ -954,6 +959,15 @@ impl Settings {
     }
 
     pub fn load(path: &Path) -> (Self, Option<String>) {
+        let fallback = |message| {
+            (
+                Self {
+                    protected_source: Some(path.to_owned()),
+                    ..Self::default()
+                },
+                Some(message),
+            )
+        };
         match fs::read(path) {
             Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
                 Ok(mut settings) if matches!(settings.version, 1 | 2) => {
@@ -979,20 +993,19 @@ impl Settings {
                     }
                     (settings, None)
                 }
-                _ => (
-                    Self::default(),
-                    Some("Открыто исходное оформление. Проверьте файл настроек.".into()),
-                ),
+                _ => fallback("Открыто исходное оформление. Проверьте файл настроек.".into()),
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => (Self::default(), None),
-            Err(error) => (
-                Self::default(),
-                Some(format!("Ошибка чтения настроек. {error}")),
-            ),
+            Err(error) => fallback(format!("Ошибка чтения настроек. {error}")),
         }
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        if self.protected_source.as_deref() == Some(path) {
+            return Err(io::Error::other(
+                "Проверьте исходный файл настроек и перезапустите «Ёлочку».",
+            ));
+        }
         let directory = path
             .parent()
             .ok_or_else(|| io::Error::other("Путь настроек"))?;
@@ -1323,6 +1336,31 @@ mod tests {
         assert!(notice.is_none());
         assert!(reloaded.reminders.is_empty());
         assert!(next_reminder(&reloaded, local(2026, 11, 27, 9, 0, 0)).is_none());
+    }
+
+    #[test]
+    fn fallback_settings_never_overwrite_an_unreadable_or_newer_profile() {
+        let path = env::temp_dir().join(format!("elochka-fallback-{}.json", std::process::id()));
+        for original in [r#"{"version":2,"saved":["#, r#"{"version":3,"height":520}"#] {
+            fs::write(&path, original).unwrap();
+            let (mut fallback, warning) = Settings::load(&path);
+            assert!(warning.is_some());
+            fallback.updates.checked_at = Some(123);
+            assert!(fallback.save(&path).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        fs::remove_file(&path).unwrap();
+
+        let (settings, warning) = Settings::load(&path);
+        assert!(warning.is_none());
+        settings.save(&path).unwrap();
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("protected_source")
+        );
+        assert!(Settings::load(&path).1.is_none());
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]
