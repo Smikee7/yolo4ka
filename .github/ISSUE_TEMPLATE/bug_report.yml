@@ -1,0 +1,34 @@
+name: Сообщить об ошибке
+description: Что-то не запускается, выглядит не так или работает не как ожидалось.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Заявка будет видна всем. Не прикладывайте файл настроек. Уберите со скриншотов имена, личные пути, переписку и данные из напоминаний.
+  - type: input
+    id: version
+    attributes:
+      label: Версия «Ёлочки»
+      description: Щёлкните правой кнопкой по значку ёлки рядом с часами и выберите «О программе…». Если приложение не запускается, укажите, откуда и когда его скачали.
+      placeholder: Например, 0.6.0
+  - type: input
+    id: system
+    attributes:
+      label: Windows и файл запуска
+      placeholder: Например, Windows 11, elochka.exe или Windows 7 SP1, elochka-x86.exe
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как повторить ошибку?
+      description: Какие действия привели к проблеме? Если дело в белочке, укажите набор, режим её появления и установлен ли пак «Лесные визиты».
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Что произошло и чего вы ожидали?
+      description: Если есть сообщение об ошибке, добавьте его текст или снимок только нужной части окна.
+    validations:
+      required: true
