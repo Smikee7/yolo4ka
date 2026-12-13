@@ -97,6 +97,8 @@ impl fmt::Display for Version {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Release {
     pub version: Version,
+    #[serde(default)]
+    machine: u16,
     size: u32,
     digest: [u8; 32],
 }
@@ -107,7 +109,7 @@ impl Release {
     }
 
     fn is_installable(self) -> bool {
-        self.version > Version::current() && self.size <= MAX_ASSET
+        self.machine == PE_MACHINE && self.version > Version::current() && self.size <= MAX_ASSET
     }
 }
 
@@ -130,6 +132,18 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    // One profile may be shared by x86 and x64. A cached checksum belongs to
+    // one executable only; untagged legacy entries also require a fresh check.
+    pub fn clear_incompatible_release(&mut self) {
+        if self
+            .available
+            .is_some_and(|release| release.machine != PE_MACHINE)
+        {
+            self.available = None;
+            self.checked_at = None;
+        }
+    }
+
     pub fn due(&self, now: i64) -> bool {
         self.automatic
             && self.checked_at.is_none_or(|checked| {
@@ -217,6 +231,7 @@ fn check_public_release(current: Version) -> io::Result<Option<Release>> {
         return Ok(None);
     }
     let mut release = Release {
+        machine: PE_MACHINE,
         version,
         // The checksum file does not supply the size of the executable.
         size: 0,
@@ -283,6 +298,7 @@ fn parse_release(bytes: &[u8], current: Version) -> io::Result<Option<Release>> 
         .and_then(decode_digest)
         .ok_or_else(|| problem("В релизе GitHub нет контрольной суммы SHA-256."))?;
     let release = Release {
+        machine: PE_MACHINE,
         version,
         size: asset.size,
         digest,
@@ -498,7 +514,7 @@ fn http_get(url: &str, limit: usize, metadata: bool) -> io::Result<Vec<u8>> {
         url,
         limit,
         metadata,
-        Duration::from_secs(65),
+        Some(Duration::from_secs(65)),
         &mut bytes,
         |_| Ok(()),
     )?;
@@ -509,12 +525,12 @@ fn http_get_into(
     url: &str,
     limit: usize,
     metadata: bool,
-    timeout: Duration,
+    timeout: Option<Duration>,
     output: &mut impl Write,
     progress: impl FnMut(usize) -> io::Result<()>,
 ) -> io::Result<usize> {
     let session = http_session()?;
-    let deadline = Instant::now() + timeout;
+    let deadline = timeout.map(|limit| Instant::now() + limit);
     let mut url = url.to_owned();
     for _ in 0..4 {
         let response = send_request(&session, &url, "GET", metadata)?;
@@ -556,13 +572,13 @@ fn redirect(request: &HttpHandle) -> io::Result<String> {
 fn read_response(
     request: &HttpHandle,
     limit: usize,
-    deadline: Instant,
+    deadline: Option<Instant>,
     output: &mut impl Write,
     mut progress: impl FnMut(usize) -> io::Result<()>,
 ) -> io::Result<usize> {
     let mut total = 0;
     let mut buffer = [0u8; 32 * 1024];
-    while Instant::now() < deadline {
+    while deadline.is_none_or(|end| Instant::now() < end) {
         progress(total)?;
         let mut read = 0;
         win32(unsafe {
@@ -712,12 +728,10 @@ pub fn download_companion(
         ));
     }
     let received = http_get_into(
-        &url,
-        size,
-        false,
-        Duration::from_secs(900),
-        output,
-        progress,
+        &url, size, false,
+        // The large pack may need more than 15 min. Keep WinHTTP's
+        // per-receive timeout and cancellation, not a whole-file deadline.
+        None, output, progress,
     )?;
     if received != size {
         return Err(problem("Не удалось скачать пакет анимаций целиком."));
@@ -1209,6 +1223,31 @@ mod tests {
             decode_digest(HASH).unwrap()
         );
         assert!(parse_checksum(format!("{HASH}  other.exe\n").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn releases_are_not_reused_for_another_architecture() {
+        let mut options = Preferences {
+            checked_at: Some(10),
+            available: Some(Release {
+                version: Version(99, 0, 0),
+                machine: PE_MACHINE,
+                size: 1,
+                digest: [0; 32],
+            }),
+            ..Preferences::default()
+        };
+        options.clear_incompatible_release();
+        assert!(options.available().is_some());
+        assert!(!options.due(11));
+        for machine in [0, PE_MACHINE ^ 1] {
+            let mut other = options.clone();
+            other.available.as_mut().unwrap().machine = machine;
+            assert!(other.available().is_none());
+            other.clear_incompatible_release();
+            assert!(other.available.is_none());
+            assert!(other.due(11));
+        }
     }
 
     #[test]

@@ -1,0 +1,40 @@
+name: Windows QA with the official squirrel pack
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  full-pack:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Fetch and verify the released v1 pack
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $path = Join-Path $env:RUNNER_TEMP 'elochka-squirrel-v1.pack'
+          curl.exe --fail --location --retry 2 --output $path 'https://github.com/Smikee7/yolo4ka/releases/download/v0.6.1/elochka-squirrel-v1.pack'
+          if ((Get-Item $path).Length -ne 417831594 -or
+              (Get-FileHash $path -Algorithm SHA256).Hash -ne '0a4c3b0fc63de21bc1a785b2ce810a362c1275e386b406f50fd36a1cfcbe3e52') {
+            throw 'Unexpected v1 pack size or SHA-256'
+          }
+          "ELOCHKA_TEST_PACK=$path" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Exercise Windows installation, masks, clicks and reward persistence
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not (Test-Path -LiteralPath $env:ELOCHKA_TEST_PACK -PathType Leaf)) {
+            throw 'ELOCHKA_TEST_PACK must be set: the integration tests skip without it'
+          }
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup toolchain install nightly-2026-07-14 --profile minimal --component rust-src
+          cargo +1.97.1 test --locked --release --target x86_64-pc-windows-msvc
+          cargo +nightly-2026-07-14 test -Z build-std --locked --release --target i686-win7-windows-msvc

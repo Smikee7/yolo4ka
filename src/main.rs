@@ -904,9 +904,13 @@ impl App {
         let design = self.settings.design();
         unsafe {
             let lights_move = design.lights_move();
-            let rewards_move = !self.locked && design.rewards_move();
+            let rewards_move = design.rewards_move();
             let hidden = self.settings.hidden || self.hidden_until.is_some();
-            if hidden || self.editing_position || !(lights_move || design.snow || rewards_move) {
+            if self.locked
+                || hidden
+                || self.editing_position
+                || !(lights_move || design.snow || rewards_move)
+            {
                 KillTimer(self.window, GLOW_TIMER);
             } else {
                 SetTimer(
@@ -922,11 +926,7 @@ impl App {
                     None,
                 );
             }
-            if hidden
-                || self.editing_position
-                || self.locked
-                || self.settings.squirrel == SquirrelMode::Off
-            {
+            if !self.squirrel_visible() {
                 KillTimer(self.window, SQUIRREL_TIMER);
             } else {
                 SetTimer(
@@ -949,12 +949,7 @@ impl App {
     }
 
     fn squirrel_tick(&mut self) {
-        if self.settings.squirrel == SquirrelMode::Off
-            || self.locked
-            || self.editing_position
-            || self.settings.hidden
-            || self.hidden_until.is_some()
-        {
+        if !self.squirrel_visible() {
             return;
         }
         let mut point = POINT::default();
@@ -973,63 +968,101 @@ impl App {
                 .as_ref()
                 .is_some_and(|target| target.hovered(point));
         let was_active = self.squirrel.active();
+        let was_feedable = self.can_feed_squirrel();
+        let was_queued = self.squirrel.feed_queued();
         let today = Local::now().format("%Y-%m-%d").to_string();
-        let classic =
-            squirrel::supports_pack(self.settings.design().silhouette, self.settings.theme);
+        let packed = self.uses_packed_squirrel();
         let changed = self.squirrel.poll_with_pack(
             self.settings.squirrel,
             over_tree,
             over_pet,
             Instant::now(),
             self.settings.squirrel_days.contains(&today),
-            classic
-                && self
-                    .squirrel_pack
-                    .as_ref()
-                    .is_some_and(long_visits::Pack::is_full),
+            packed,
         );
+        if was_queued && packed && !self.squirrel.feed_queued() {
+            // Reevaluate eligibility and the day at the actual start, even
+            // if the request arrived just before midnight.
+            self.feed_squirrel();
+            return;
+        }
         if self.squirrel.active() || changed {
             self.refresh_tree(false);
         }
         if was_active != self.squirrel.active() {
             self.sync_glow_timer();
+        } else if was_feedable != self.can_feed_squirrel() {
+            self.sync_squirrel_pack_controls();
         }
     }
 
-    pub(crate) fn feed_squirrel(&mut self) {
-        if self.settings.squirrel == SquirrelMode::Off {
-            return;
-        }
-        let today = Local::now().format("%Y-%m-%d").to_string();
-        let reward = if self.settings.squirrel_days.insert(today) {
-            self.save();
-            squirrel::Reward::earned_on(self.settings.squirrel_days.len())
-        } else {
-            None
-        };
-        if !self.settings.hidden
+    pub(crate) fn pack_compatible(&self) -> bool {
+        squirrel::supports_pack(self.settings.design().silhouette, self.settings.theme)
+    }
+
+    fn uses_packed_squirrel(&self) -> bool {
+        self.pack_compatible()
+            && self
+                .squirrel_pack
+                .as_ref()
+                .is_some_and(long_visits::Pack::is_full)
+    }
+
+    fn squirrel_visible(&self) -> bool {
+        self.settings.squirrel != SquirrelMode::Off
+            && !self.settings.hidden
             && self.hidden_until.is_none()
             && !self.locked
             && !self.editing_position
-        {
-            let classic =
-                squirrel::supports_pack(self.settings.design().silhouette, self.settings.theme);
-            if classic
-                && self
-                    .squirrel_pack
-                    .as_ref()
-                    .is_some_and(long_visits::Pack::is_full)
-            {
-                self.squirrel.feed_packed(Instant::now(), reward);
-            } else {
-                self.squirrel.feed_with(Instant::now(), reward);
-            }
-            self.refresh_tree(true);
-            self.sync_glow_timer();
+            && !self.effect.as_ref().is_some_and(|effect| effect.full)
+    }
+
+    pub(crate) fn can_feed_squirrel(&self) -> bool {
+        self.squirrel_visible()
+            && self.tree.is_some()
+            && (!self.uses_packed_squirrel() || self.squirrel.can_feed_packed())
+    }
+
+    fn record_feed(&mut self, today: String) {
+        // Retry an earlier failed write, but never award a second day.
+        let first = self.settings.squirrel_days.insert(today);
+        if (first || self.settings_error.is_some()) && !self.save() {
+            self.update_notice(
+                "Угощение не сохранено на диске. Проверьте настройки и попробуйте ещё раз.",
+                true,
+                false,
+            );
         }
         if let Some(editor) = &self.editor {
             editor.sync_squirrel(self);
         }
+    }
+
+    pub(crate) fn feed_squirrel(&mut self) {
+        if !self.can_feed_squirrel() {
+            return;
+        }
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let reward = if self.settings.squirrel_days.contains(&today) {
+            None
+        } else {
+            squirrel::Reward::earned_on(self.settings.squirrel_days.len() + 1)
+        };
+        let now = Instant::now();
+        if self.uses_packed_squirrel() {
+            if !self.squirrel.feed_packed(now, reward) {
+                return;
+            }
+        } else {
+            self.squirrel.feed_with(now, reward);
+        }
+        // During an autonomous visit the command is queued. A cancelled
+        // queue must not count as a feeding; squirrel_tick records its start.
+        if !self.squirrel.feed_queued() {
+            self.record_feed(today);
+        }
+        self.refresh_tree(true);
+        self.sync_glow_timer();
     }
 
     pub(crate) fn set_squirrel_mode(&mut self, mode: SquirrelMode) {
@@ -1040,14 +1073,7 @@ impl App {
     }
 
     fn can_preview_squirrel(&self) -> bool {
-        self.settings.squirrel != SquirrelMode::Off
-            && squirrel::supports_pack(self.settings.design().silhouette, self.settings.theme)
-            && !self.settings.hidden
-            && self.hidden_until.is_none()
-            && !self.locked
-            && !self.editing_position
-            && !self.squirrel.active()
-            && !self.effect.as_ref().is_some_and(|effect| effect.full)
+        self.squirrel_visible() && self.pack_compatible() && !self.squirrel.active()
     }
 
     pub(crate) fn squirrel_pack_status(&self) -> SquirrelPackStatus {
@@ -1055,10 +1081,7 @@ impl App {
             SquirrelPackStatus::Transferring(work.last_percent)
         } else if self.squirrel_pack.is_some() {
             SquirrelPackStatus::Installed {
-                compatible: squirrel::supports_pack(
-                    self.settings.design().silhouette,
-                    self.settings.theme,
-                ),
+                compatible: self.pack_compatible(),
                 playable: self.can_preview_squirrel(),
             }
         } else {
@@ -1286,6 +1309,14 @@ impl App {
             }
         }
         self.refresh_tree(true);
+        self.sync_editor_preview(true);
+    }
+
+    fn sync_editor_preview(&mut self, force: bool) {
+        if let Some(mut editor) = self.editor.take() {
+            editor.desktop_changed(self, force);
+            self.editor = Some(editor);
+        }
     }
 
     fn display_changed(&mut self) {
@@ -1301,6 +1332,7 @@ impl App {
         self.refresh_tree(true);
         self.restore_tree_order();
         self.sync_glow_timer();
+        self.sync_editor_preview(true);
     }
 
     fn restore_clock(&mut self) {
@@ -1323,18 +1355,27 @@ impl App {
         self.arm_clock(now);
     }
 
+    fn resume_clock(&mut self) {
+        // Resume and unlock may be delivered together, or a few seconds
+        // after a scheduled notification. clock() de-duplicates by local time.
+        if !self.locked {
+            self.next = model::next_after_resume(&self.settings, Local::now());
+            self.clock();
+        }
+    }
+
     fn arm_clock(&self, now: DateTime<Local>) {
         let mut wait = model::until_next_minute(now);
         if let Some(deadline) = self.hidden_until {
             let remaining = deadline.saturating_duration_since(Instant::now());
             wait = wait.min((remaining.as_millis() + 1).min(60_000) as u32);
         }
-        for at in self
-            .next
-            .map(|event| event.at)
-            .into_iter()
-            .chain(self.snooze.as_ref().map(|(at, _)| *at))
-        {
+        for at in self.next.map(|event| event.at).into_iter().chain(
+            self.snooze
+                .as_ref()
+                .filter(|_| !self.locked)
+                .map(|(at, _)| *at),
+        ) {
             let ms = (at - now).num_milliseconds().clamp(10, 60_000) as u32;
             wait = wait.min(ms);
         }
@@ -1349,19 +1390,19 @@ impl App {
         let due = |event: Option<Scheduled>| event.filter(|event| event.at <= now);
         if let Some(event) = due(self.next) {
             self.fired.retain(|at| at.date() == now.date_naive());
-            if self.fired.insert(event.at.naive_local())
-                && !self.locked
-                && (now - event.at).num_seconds() <= 15
+            if !self.locked
+                && now - event.at <= model::reminder_grace()
+                && self.fired.insert(event.at.naive_local())
                 && let Some(reminder) = self.settings.reminders.get(event.index).cloned()
             {
                 self.remind(reminder);
             }
             self.next = model::next_reminder(&self.settings, now);
         }
-        if self.snooze.as_ref().is_some_and(|(at, _)| *at <= now)
+        if !self.locked
+            && self.snooze.as_ref().is_some_and(|(at, _)| *at <= now)
             && let Some((at, reminder)) = self.snooze.take()
-            && !self.locked
-            && (now - at).num_seconds() <= 15
+            && now - at <= model::reminder_grace()
         {
             self.remind(reminder);
         }
@@ -1391,6 +1432,7 @@ impl App {
                 self.refresh_tree(label_changed);
             }
         }
+        self.sync_editor_preview(false);
         self.update_tray();
         self.arm_clock(now);
     }
@@ -1505,8 +1547,14 @@ impl App {
                 self.refresh_tree(false);
                 self.sync_glow_timer();
             }
-        } else {
+        } else if self.pack_compatible() {
             self.install_squirrel(None);
+        } else {
+            self.update_notice(
+                "Для пака нужна «Ёлка → Классика». Обычная белочка доступна без пака.",
+                false,
+                false,
+            );
         }
     }
 
@@ -1791,7 +1839,15 @@ impl App {
                 },
             );
             if self.settings.squirrel != SquirrelMode::Off {
-                item(MENU_FEED, "Угостить белочку", MF_STRING);
+                item(
+                    MENU_FEED,
+                    "Угостить белочку",
+                    if self.can_feed_squirrel() {
+                        MF_STRING
+                    } else {
+                        MF_GRAYED
+                    },
+                );
             }
             let (label, flags) = if let Some(work) = &self.squirrel_pack_work {
                 (
@@ -1807,8 +1863,10 @@ impl App {
                         MF_GRAYED
                     },
                 )
-            } else {
+            } else if self.pack_compatible() {
                 (format!("Скачать пак «{}»…", long_visits::NAME), MF_STRING)
+            } else {
+                ("Пак доступен для «Ёлка → Классика»".into(), MF_GRAYED)
             };
             item(MENU_SHOW_LONG_VISIT, &label, flags);
             item(
@@ -2168,6 +2226,7 @@ impl App {
             lunch,
         });
         self.refresh_tree(false);
+        self.sync_glow_timer();
         self.effect_tick();
         unsafe {
             SetTimer(
@@ -2244,6 +2303,7 @@ impl App {
                     DestroyWindow(effect.dim);
                 }
             }
+            self.sync_glow_timer();
         }
     }
 }
@@ -2540,7 +2600,7 @@ unsafe extern "system" fn tree_proc(
                     app.clock();
                     app.restore_tree_order_if_needed();
                 }
-                GLOW_TIMER if !app.squirrel.has_packed_visit() => {
+                GLOW_TIMER if !app.locked && !app.squirrel.has_packed_visit() => {
                     app.refresh_tree(false);
                 }
                 EFFECT_TIMER => app.effect_tick(),
@@ -2552,12 +2612,13 @@ unsafe extern "system" fn tree_proc(
             WM_POWERBROADCAST
                 if matches!(wparam as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) =>
             {
-                app.restore_clock();
+                app.resume_clock();
                 app.display_changed();
             }
             WM_TIMECHANGE | WM_POWERBROADCAST => {
                 app.restore_clock();
                 app.refresh_tree(true);
+                app.sync_editor_preview(true);
             }
             WM_WTSSESSION_CHANGE => match wparam as u32 {
                 WTS_SESSION_LOCK => {
@@ -2566,11 +2627,12 @@ unsafe extern "system" fn tree_proc(
                     app.squirrel.reset();
                     app.refresh_tree(false);
                     app.sync_glow_timer();
+                    app.sync_editor_preview(false);
                 }
                 WTS_SESSION_UNLOCK => {
                     app.locked = false;
-                    app.restore_clock();
-                    app.clock();
+                    app.resume_clock();
+                    app.sync_editor_preview(true);
                     app.restore_tree_order();
                     app.sync_glow_timer();
                 }
@@ -2692,6 +2754,20 @@ mod tests {
         assert!(app.squirrel_pack.as_ref().unwrap().is_full());
         eprintln!("Windows monitor DPI: {}", app.monitor.dpi);
         app.settings.squirrel = SquirrelMode::Hover;
+        app.settings.hidden = true;
+        app.feed_squirrel();
+        app.settings.hidden = false;
+        app.hidden_until = Some(Instant::now() + Duration::from_secs(60));
+        app.feed_squirrel();
+        app.hidden_until = None;
+        app.locked = true;
+        app.feed_squirrel();
+        app.locked = false;
+        app.editing_position = true;
+        app.feed_squirrel();
+        app.editing_position = false;
+        assert!(app.settings.squirrel_days.is_empty());
+        assert!(!app.squirrel.active());
         app.settings.placement = Placement::from_origin(
             app.monitor.work,
             app.inset(),

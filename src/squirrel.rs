@@ -139,7 +139,7 @@ pub struct Squirrel {
     next_visit: Option<Instant>,
     visit: Option<Visit>,
     packed_visit: Option<crate::packed_squirrel::Visit>,
-    queued_feed: Option<Option<Reward>>,
+    queued_feed: bool,
     next_preview: usize,
     next_ambient: usize,
     sniff_next_r0: bool,
@@ -194,7 +194,7 @@ impl Squirrel {
     pub fn reset(&mut self) {
         self.visit = None;
         self.packed_visit = None;
-        self.queued_feed = None;
+        self.queued_feed = false;
         self.next_visit = None;
         self.hover_since = None;
         self.hover_used = false;
@@ -202,7 +202,7 @@ impl Squirrel {
 
     fn start(&mut self, now: Instant, mood: Mood, reward: Option<Reward>) {
         self.packed_visit = None;
-        self.queued_feed = None;
+        self.queued_feed = false;
         let prev = self.visit.as_ref().filter(|visit| now < visit.end);
         let perch = prev.filter(|visit| mood == Mood::Eating && visit.mood == Mood::Hungry);
         let route = if let Some(visit) = perch {
@@ -308,18 +308,29 @@ impl Squirrel {
         self.packed_visit.is_some()
     }
 
-    pub fn feed_packed(&mut self, now: Instant, reward: Option<Reward>) {
+    pub fn feed_queued(&self) -> bool {
+        self.queued_feed
+    }
+
+    pub fn can_feed_packed(&self) -> bool {
+        self.packed_visit
+            .as_ref()
+            .is_none_or(|visit| visit.can_feed() || (visit.is_autonomous() && !self.feed_queued()))
+    }
+
+    pub fn feed_packed(&mut self, now: Instant, reward: Option<Reward>) -> bool {
+        if !self.can_feed_packed() {
+            return false;
+        }
         match self.packed_visit.as_ref() {
-            Some(visit) if visit.can_feed() => {
+            Some(visit) if visit.is_autonomous() => self.queued_feed = true,
+            Some(_) => {
                 let phrase = self.phrase(Mood::Eating, reward).unwrap();
                 self.packed_visit.as_mut().unwrap().feed(phrase);
             }
-            Some(visit) if visit.is_autonomous() => {
-                self.queued_feed.get_or_insert(reward);
-            }
-            Some(_) => (),
             None => self.start_packed(now, Mood::Eating, reward),
         }
+        true
     }
 
     #[cfg(test)]
@@ -357,12 +368,9 @@ impl Squirrel {
                 return false;
             }
             self.packed_visit = None;
-            if let Some(reward) = self.queued_feed.take()
-                && mode != SquirrelMode::Off
-                && full_pack
-            {
-                self.start_packed(now, Mood::Eating, reward);
-            }
+            // The desktop starts an accepted queued feed after the visit.
+            // That is when the local day (and therefore the reward) is known.
+            self.queued_feed = false;
             return true;
         }
         let mut redraw = false;
@@ -544,6 +552,31 @@ impl BubbleLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_feeding_accepts_once_and_rejects_repeated_or_departing_visits() {
+        let start = Instant::now();
+        let mut pet = Squirrel::default();
+        assert!(pet.feed_packed(start, Some(Reward::Acorn)));
+        assert!(!pet.feed_packed(start, None));
+        pet.reset();
+        pet.preview_long_visit(start);
+        assert!(pet.feed_packed(start, None));
+        assert!(pet.feed_queued());
+        assert!(!pet.feed_packed(start, None));
+        pet.reset();
+        assert!(!pet.feed_queued());
+        pet.start_packed(start, Mood::Hungry, None);
+        for tick in 1..900 {
+            let time = start + Duration::from_millis(tick * 42);
+            pet.poll_with_pack(SquirrelMode::Hover, false, false, time, false, true);
+            if pet.has_packed_visit() && !pet.can_feed_packed() {
+                assert!(!pet.feed_packed(time, Some(Reward::Acorn)));
+                return;
+            }
+        }
+        panic!("no exit phase reached");
+    }
 
     #[test]
     fn rare_visits_wait_for_the_timer_despite_mouse_activity() {

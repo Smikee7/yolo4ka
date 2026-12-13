@@ -270,7 +270,7 @@ impl ChromeColors {
 struct WindowChrome {
     colors: Cell<ChromeColors>,
     page: Cell<u8>,
-    dpi: u32,
+    dpi: Cell<u32>,
 }
 
 impl Drop for WindowChrome {
@@ -284,6 +284,8 @@ struct Control {
     window: HWND,
     page: u8,
     checkbox: bool,
+    bounds: [i32; 4],
+    combo: bool,
 }
 
 struct Snapshot {
@@ -303,6 +305,7 @@ pub struct Editor {
     controls: Vec<Control>,
     preview: Option<Surface>,
     preview_base: Option<art::TreeArt>,
+    preview_clock: (Option<String>, u32),
     reward_phase: Option<usize>,
     preview_frame: Option<RgbaImage>,
     stage: Option<Surface>,
@@ -345,6 +348,32 @@ pub fn register_window(instance: HINSTANCE, icon: HICON) -> io::Result<()> {
     register(instance, CLASS, Some(procedure), icon, null_mut())
 }
 
+fn fitted_dpi(area: RECT, frame_width: i32, frame_height: i32, requested: u32) -> u32 {
+    let fit = (((area.bottom - area.top - frame_height - 12) * 96 / WINDOW_H)
+        .min((area.right - area.left - frame_width - 12) * 96 / WINDOW_W))
+    .max(1) as u32;
+    requested.clamp(1, fit)
+}
+
+#[test]
+fn editor_fits_small_and_offset_displays_at_high_dpi() {
+    for (width, height, dpi) in [(1366, 728, 144), (1920, 1040, 144), (3840, 2100, 192)] {
+        let area = RECT {
+            left: -width,
+            top: 24,
+            right: 0,
+            bottom: height + 24,
+        };
+        let fit = fitted_dpi(area, 16, 40, dpi);
+        assert!(scale(WINDOW_W, fit) + 16 <= width);
+        assert!(scale(WINDOW_H, fit) + 40 <= height);
+        assert!(fit <= dpi);
+        if width == 3840 {
+            assert_eq!(fit, 192);
+        }
+    }
+}
+
 pub fn open(app: &mut App) {
     let monitor = monitor_for(&app.settings.monitor);
     let area = monitor.work;
@@ -354,10 +383,7 @@ pub fn open(app: &mut App) {
     unsafe { AdjustWindowRectEx(&mut frame, style, 0, ex_style) };
     let frame_width = frame.right - frame.left;
     let frame_height = frame.bottom - frame.top;
-    let fit = (((area.bottom - area.top - frame_height - 12) * 96 / WINDOW_H)
-        .min((area.right - area.left - frame_width - 12) * 96 / WINDOW_W))
-    .max(1) as u32;
-    let dpi = monitor.dpi.min(fit);
+    let dpi = fitted_dpi(area, frame_width, frame_height, monitor.dpi);
     let (width, height) = (
         scale(WINDOW_W, dpi) + frame_width,
         scale(WINDOW_H, dpi) + frame_height,
@@ -399,7 +425,7 @@ pub fn open(app: &mut App) {
     let chrome = Rc::new(WindowChrome {
         colors: Cell::new(ChromeColors::new(palette)),
         page: Cell::new(QUICK_PAGE),
-        dpi,
+        dpi: Cell::new(dpi),
     });
     unsafe {
         set_window_long_ptr(window, GWLP_USERDATA, Rc::as_ptr(&chrome) as isize);
@@ -416,6 +442,7 @@ pub fn open(app: &mut App) {
         controls: Vec::new(),
         preview: None,
         preview_base: None,
+        preview_clock: (None, 0),
         reward_phase: None,
         preview_frame: None,
         stage: None,
@@ -485,6 +512,94 @@ pub fn open(app: &mut App) {
 }
 
 impl Editor {
+    // Relayout existing controls rather than reopening the editor: drafts,
+    // undo history, selection and the scroll position belong to this window.
+    fn change_dpi(&mut self, app: &App, requested: u32, suggested: RECT) {
+        let center = POINT {
+            x: suggested.left + (suggested.right - suggested.left) / 2,
+            y: suggested.top + (suggested.bottom - suggested.top) / 2,
+        };
+        let Some(monitor) = crate::platform::Monitor::at(center) else {
+            return;
+        };
+        let area = monitor.work;
+        let mut client = RECT::default();
+        unsafe {
+            // Let Windows apply the new nonclient frame before measuring it.
+            if SetWindowPos(
+                self.window,
+                null_mut(),
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            ) == 0
+                || GetClientRect(self.window, &mut client) == 0
+            {
+                return;
+            }
+        }
+        let fw = (suggested.right - suggested.left - client.right).max(0);
+        let fh = (suggested.bottom - suggested.top - client.bottom).max(0);
+        let dpi = fitted_dpi(area, fw, fh, requested);
+        let width = scale(WINDOW_W, dpi) + fw;
+        let height = scale(WINDOW_H, dpi) + fh;
+        let x = suggested
+            .left
+            .clamp(area.left, (area.right - width).max(area.left));
+        let y = suggested
+            .top
+            .clamp(area.top, (area.bottom - height).max(area.top));
+        unsafe {
+            SetWindowPos(
+                self.window,
+                null_mut(),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        if dpi != self.dpi {
+            self.dpi = dpi;
+            self.chrome.dpi.set(dpi);
+            let old = [self.font, self.small_font, self.heading];
+            self.font = font("Segoe UI", scale(14, dpi), false);
+            self.small_font = font("Segoe UI", scale(12, dpi), false);
+            self.heading = font("Georgia", scale(25, dpi), true);
+            for control in &self.controls {
+                let hwnd = control.window;
+                let [x, y, w, h] = control.bounds.map(|value| scale(value, dpi));
+                unsafe {
+                    let heading = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT == old[2];
+                    let face = if heading { self.heading } else { self.font };
+                    SendMessageW(hwnd, WM_SETFONT, face as WPARAM, 0);
+                    SetWindowPos(hwnd, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                    if control.combo {
+                        self.combo_heights(hwnd);
+                    }
+                }
+            }
+            for face in old {
+                unsafe {
+                    DeleteObject(face);
+                }
+            }
+            self.stage = None;
+            self.board_frame = None;
+            self.make_thumbnails(&app.assets);
+            self.apply_palette(app.settings.dark_settings);
+            self.update_look_gallery();
+        }
+        self.desktop_changed(app, true);
+        self.redraw_tiles();
+        unsafe {
+            InvalidateRect(self.window, null(), 0);
+        }
+    }
+
     fn apply_palette(&mut self, dark: bool) {
         let palette = if dark { &DARK } else { &LIGHT };
         if !std::ptr::eq(self.chrome.colors.get().palette, palette) {
@@ -969,6 +1084,8 @@ impl Editor {
             window,
             page,
             checkbox,
+            bounds,
+            combo: class == "COMBOBOX",
         });
         window
     }
@@ -1095,6 +1212,11 @@ impl Editor {
                 SendMessageW(window, CB_ADDSTRING, 0, wide(value).as_ptr() as LPARAM);
             }
         }
+        self.combo_heights(window);
+        self.select(id, 0);
+    }
+
+    fn combo_heights(&self, window: HWND) {
         unsafe {
             SendMessageW(window, CB_SETITEMHEIGHT, 0, scale(23, self.dpi) as LPARAM);
             SendMessageW(
@@ -1104,7 +1226,6 @@ impl Editor {
                 scale(21, self.dpi) as LPARAM,
             );
         }
-        self.select(id, 0);
     }
 
     fn input(&mut self, page: u8, id: u32, bounds: [i32; 4], max: usize) {
@@ -1489,16 +1610,7 @@ impl Editor {
         self.set_value(HALO, i32::from(design.glow));
         self.set_value(SPEED, i32::from(design.speed));
         self.sync_slider_labels(design);
-        let moving = design.lights_move();
-        if !moving && self.preview_started.take().is_some() {
-            self.motion_caption();
-        }
-        unsafe {
-            EnableWindow(self.hwnd(SPEED), i32::from(moving));
-            EnableWindow(self.hwnd(PLAY), i32::from(moving));
-            EnableWindow(self.hwnd(STRAND_PLAY), i32::from(moving));
-            EnableWindow(self.hwnd(SNOW_DENSITY), i32::from(design.snow));
-        }
+        self.sync_motion_controls(design);
         self.select(
             SHAPE,
             Silhouette::ALL
@@ -1528,6 +1640,19 @@ impl Editor {
         self.sync_strands(design);
     }
 
+    fn sync_motion_controls(&mut self, design: &Design) {
+        let moving = design.lights_move();
+        if !moving && self.preview_started.take().is_some() {
+            self.motion_caption();
+        }
+        unsafe {
+            EnableWindow(self.hwnd(SPEED), i32::from(moving));
+            EnableWindow(self.hwnd(PLAY), i32::from(moving));
+            EnableWindow(self.hwnd(STRAND_PLAY), i32::from(moving));
+            EnableWindow(self.hwnd(SNOW_DENSITY), i32::from(design.snow));
+        }
+    }
+
     fn motion_caption(&self) {
         let caption = if self.preview_started.is_some() {
             "Пауза"
@@ -1548,9 +1673,6 @@ impl Editor {
                 .position(|item| *item == mode)
                 .unwrap_or_default(),
         );
-        unsafe {
-            EnableWindow(self.hwnd(FEED), i32::from(mode != SquirrelMode::Off));
-        }
         self.sync_toy_catalog(app);
         if mode == SquirrelMode::Off && days == 0 {
             self.set_text(SQUIRREL_STATUS, "Выберите режим белочки");
@@ -1593,6 +1715,12 @@ impl Editor {
     pub(crate) fn sync_squirrel_pack(&self, app: &App) {
         let name = crate::long_visits::NAME;
         let (status, primary, primary_enabled, file_enabled) = match app.squirrel_pack_status() {
+            SquirrelPackStatus::Available if !app.pack_compatible() => (
+                "Для пака: Ёлка → Классика".to_owned(),
+                "Скачать пак",
+                false,
+                true,
+            ),
             SquirrelPackStatus::Available => {
                 (format!("{name} · 399 МиБ"), "Скачать пак", true, true)
             }
@@ -1617,6 +1745,7 @@ impl Editor {
         self.set_text(PACK_STATUS, &status);
         self.set_text(PACK_PRIMARY, primary);
         unsafe {
+            EnableWindow(self.hwnd(FEED), i32::from(app.can_feed_squirrel()));
             EnableWindow(self.hwnd(PACK_PRIMARY), i32::from(primary_enabled));
             EnableWindow(self.hwnd(PACK_FILE), i32::from(file_enabled));
             InvalidateRect(self.hwnd(PACK_PRIMARY), null(), 1);
@@ -1882,6 +2011,19 @@ impl Editor {
             app.settings_changed();
         } else {
             app.settings = previous;
+            if link_exists != enable_startup {
+                let restored = crate::platform::set_startup(link_exists);
+                set_checked(
+                    self.hwnd(STARTUP),
+                    crate::platform::startup_link().is_ok_and(|path| path.is_file()),
+                );
+                if let Err(error) = restored {
+                    self.status(&format!(
+                        "Не удалось сохранить настройки и вернуть автозапуск. {error}"
+                    ));
+                    return false;
+                }
+            }
         }
         self.status(
             app.settings_error
@@ -1951,7 +2093,37 @@ impl Editor {
         self.stage = Some(surface);
     }
 
+    fn preview_stamp(app: &App, now: chrono::DateTime<Local>) -> (Option<String>, u32) {
+        let label = app
+            .settings
+            .plaque
+            .then(|| crate::model::countdown(now, app.settings.detailed));
+        let day = if app.settings.design().december_lights {
+            crate::model::december_day(now)
+        } else {
+            0
+        };
+        (label, day)
+    }
+
+    pub(crate) fn desktop_changed(&mut self, app: &App, force: bool) {
+        if self.has_preview()
+            && !app.locked
+            && (force || self.preview_clock != Self::preview_stamp(app, Local::now()))
+        {
+            self.refresh(app);
+        } else {
+            self.sync_preview_timer(app);
+        }
+    }
+
     fn refresh(&mut self, app: &App) {
+        self.rebuild_preview(app);
+        self.render_preview(app);
+        self.sync_preview_timer(app);
+    }
+
+    fn rebuild_preview(&mut self, app: &App) {
         if self.stage.is_none() {
             self.prepare_stage();
         }
@@ -1965,7 +2137,9 @@ impl Editor {
             app.settings.plaque,
             self.reward_phase,
         );
-        app.decorate(&mut base, Local::now());
+        let now = Local::now();
+        app.decorate(&mut base, now);
+        self.preview_clock = Self::preview_stamp(app, now);
         if self
             .preview
             .as_ref()
@@ -1975,8 +2149,6 @@ impl Editor {
             self.preview_frame = Some(base.image.clone());
         }
         self.preview_base = Some(base);
-        self.render_preview(app);
-        self.sync_preview_timer(app);
     }
 
     fn render_preview(&mut self, app: &App) {
@@ -1990,21 +2162,14 @@ impl Editor {
             self.preview_started = None;
             self.motion_caption();
         }
-        let reward_phase = app.reward_phase();
-        if self.reward_phase != reward_phase && self.preview.is_some() {
-            let mut base = app.assets.compose_animated(
-                (
-                    (tree.right - tree.left) as u32,
-                    (tree.bottom - tree.top) as u32,
-                ),
-                app.settings.theme,
-                app.settings.design(),
-                app.settings.plaque,
-                reward_phase,
-            );
-            app.decorate(&mut base, Local::now());
-            self.preview_base = Some(base);
-            self.reward_phase = reward_phase;
+        // A desktop resize can arrive during an animated reward. Never mix
+        // a newly composed base with a frame/surface from the old size.
+        if self.preview.as_ref().is_some_and(|surface| {
+            self.reward_phase != app.reward_phase()
+                || surface.width != tree.right - tree.left
+                || surface.height != tree.bottom - tree.top
+        }) {
+            self.rebuild_preview(app);
         }
         let (Some(base), Some(frame), Some(surface)) = (
             &self.preview_base,
@@ -2084,6 +2249,7 @@ impl Editor {
         let snow = app.settings.design().snow;
         let interval = unsafe {
             (self.has_preview()
+                && !app.locked
                 && (self.preview_started.is_some() || snow || app.settings.design().rewards_move())
                 && IsIconic(self.window) == 0
                 && IsWindowVisible(self.window) != 0)
@@ -2547,20 +2713,59 @@ impl Editor {
         }
     }
 
-    fn add_ornament(&mut self, app: &mut App, kind: OrnamentKind, x: f32, y: f32) {
+    fn room_for_toy(&self, app: &App) -> bool {
         if app.settings.design().ornaments.len() >= 100 {
+            self.status("На ёлке уже 100 игрушек. Сначала снимите одну.");
+            return false;
+        }
+        true
+    }
+
+    fn obscured(&self, app: &App, toy: &Ornament) -> bool {
+        if !app.settings.plaque {
+            return false;
+        }
+        let bounds = self.tree_bounds(app);
+        art::covers_plaque(app.tree_size(), toy)
+            || art::covers_plaque(
+                (bounds.right - bounds.left, bounds.bottom - bounds.top),
+                toy,
+            )
+    }
+
+    fn add_ornament(&mut self, app: &mut App, mut toy: Ornament, automatic: bool) {
+        if !self.room_for_toy(app) {
             return;
         }
+        if automatic {
+            let Some(point) = self.preview_base.as_ref().and_then(|base| {
+                art::free_branch(
+                    &base.image,
+                    app.settings.design(),
+                    &toy,
+                    app.settings.plaque.then(|| app.tree_size()),
+                )
+            }) else {
+                self.status("Свободной ветки не нашлось. Перетащите игрушку на ёлку вручную.");
+                return;
+            };
+            (toy.x, toy.y) = point;
+        }
+        if self.obscured(app, &toy) {
+            self.status("Игрушку закроет отсчёт. Выберите ветку выше.");
+            self.render_preview(app);
+            return;
+        }
+        self.save_undo(app);
         let items = &mut app.settings.design_mut().ornaments;
         self.active_ornament = Some(items.len());
-        items.push(Ornament::new(kind, x, y));
+        items.push(toy);
+        self.select_item(app);
+        self.changed(app);
     }
 
     fn start_gallery_drag(&mut self, app: &App, id: u32) {
-        if self.page != DESIGN_PAGE
-            || self.pane == STRAND_PANE
-            || app.settings.design().ornaments.len() >= 100
-        {
+        if self.page != DESIGN_PAGE || self.pane == STRAND_PANE || !self.room_for_toy(app) {
             return;
         }
         let Some((kind, _)) = id
@@ -2660,7 +2865,9 @@ impl Editor {
         if let Some(kind) = self.gallery_drag {
             match message {
                 WM_MOUSEMOVE => {
-                    self.gallery_preview = eligible.then_some((x, y));
+                    self.gallery_preview = (eligible
+                        && !self.obscured(app, &Ornament::new(kind, x, y)))
+                    .then_some((x, y));
                     self.render_preview(app);
                 }
                 WM_LBUTTONUP | WM_CAPTURECHANGED => {
@@ -2676,11 +2883,7 @@ impl Editor {
                         let over_gallery = (gallery.left..gallery.right).contains(&point.x)
                             && (gallery.top..gallery.bottom).contains(&point.y);
                         if eligible || over_gallery {
-                            self.save_undo(app);
-                            let (x, y) = if eligible { (x, y) } else { (0.50, 0.53) };
-                            self.add_ornament(app, kind, x, y);
-                            self.select_item(app);
-                            self.changed(app);
+                            self.add_ornament(app, Ornament::new(kind, x, y), over_gallery);
                             return;
                         }
                     }
@@ -2704,6 +2907,21 @@ impl Editor {
             self.select_item(app);
             self.render_preview(app);
         } else if message == WM_MOUSEMOVE && self.dragging {
+            if let Some(item) = self
+                .active_ornament
+                .and_then(|i| app.settings.design().ornaments.get(i))
+                && self.obscured(
+                    app,
+                    &Ornament {
+                        x: x.clamp(0.05, 0.95),
+                        y: y.clamp(0.12, 0.94),
+                        ..item.clone()
+                    },
+                )
+            {
+                self.status("Игрушку закроет отсчёт. Выберите ветку выше.");
+                return;
+            }
             if !self.drag_changed {
                 self.save_undo(app);
                 self.drag_changed = true;
@@ -2864,6 +3082,10 @@ impl Editor {
             _ => {}
         }
         self.sync_slider_labels(app.settings.design());
+        if id == BRIGHTNESS {
+            self.sync_motion_controls(app.settings.design());
+            self.sync_preview_timer(app);
+        }
         if matches!(id, TOY_SIZE | ANGLE) {
             let item = &app.settings.design().ornaments[self.active_ornament.unwrap()];
             self.set_text(SIZE_VALUE, &format!("Размер   {}%", item.size));
@@ -2910,6 +3132,7 @@ impl Editor {
             app.settings.theme = look.theme(app.settings.theme);
             *app.settings.design_mut() = Design::preset(look);
             self.preview_snow.reset();
+            self.set_text(NAME, "");
             self.selected_look = Some(look);
             self.active_ornament = None;
             self.select_item(app);
@@ -2927,10 +3150,7 @@ impl Editor {
                 return true;
             }
             self.cancel_strand();
-            self.save_undo(app);
-            self.add_ornament(app, kind, 0.5, 0.53);
-            self.select_item(app);
-            self.changed(app);
+            self.add_ornament(app, Ornament::new(kind, 0.5, 0.53), true);
             return true;
         }
         let mode = if id == REWARD_LIGHT {
@@ -2956,6 +3176,9 @@ impl Editor {
                 self.motion_caption();
             }
             if mode == Garland::Fireflies {
+                if design.brightness == 0 {
+                    design.brightness = 75;
+                }
                 self.preview_started = Some(Instant::now());
                 self.motion_caption();
                 if id == REWARD_LIGHT {
@@ -3004,6 +3227,7 @@ impl Editor {
             MOVE_TREE => {
                 app.set_position_editing(!app.editing_position);
                 self.sync_desktop(app);
+                self.sync_squirrel_pack(app);
                 return true;
             }
             HOUR_HIDE => {
@@ -3014,6 +3238,7 @@ impl Editor {
                 };
                 app.command(command);
                 self.sync_desktop(app);
+                self.sync_squirrel_pack(app);
                 return true;
             }
             SHOW_LOOKS | SHOW_TOYS | TOY_CATEGORY | SHOW_REWARDS => {
@@ -3259,6 +3484,7 @@ impl Editor {
                 let Some(previous) = self.history.pop() else {
                     return true;
                 };
+                self.set_text(NAME, "");
                 app.settings.theme = previous.theme;
                 app.settings.designs = previous.designs;
                 self.selected_look = app.settings.current_builtin();
@@ -3271,6 +3497,7 @@ impl Editor {
                 }
             }
             THEME => {
+                self.set_text(NAME, "");
                 self.cancel_strand();
                 self.save_undo(app);
                 app.settings.theme = if self.selected(THEME) == 0 {
@@ -3316,10 +3543,33 @@ impl Editor {
                     theme: app.settings.theme,
                     design: app.settings.design().clone(),
                 };
+                let previous = app.settings.saved.clone();
                 let items = &mut app.settings.saved;
                 let index = if let Some(index) =
                     items.iter().position(|item| item.name == saved.name)
                 {
+                    let text = format!(
+                        "Заменить набор «{}»?\n\nДа — заменить.\nНет — ввести имя для копии.\nОтмена — ничего не менять.",
+                        saved.name
+                    );
+                    let choice = unsafe {
+                        MessageBoxW(
+                            self.window,
+                            wide(&text).as_ptr(),
+                            wide("Сохранить набор").as_ptr(),
+                            MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3,
+                        )
+                    };
+                    if choice != IDYES {
+                        if choice == IDNO {
+                            self.set_text(NAME, "");
+                            unsafe {
+                                SetFocus(self.hwnd(NAME));
+                            }
+                            self.status("Введите имя копии и нажмите «Сохранить набор».");
+                        }
+                        return true;
+                    }
                     items[index] = saved;
                     index
                 } else if items.len() < 50 {
@@ -3329,12 +3579,17 @@ impl Editor {
                     self.status("Можно сохранить до 50 наборов. Выберите существующее название.");
                     return true;
                 };
-                self.sync_saved(app);
-                self.select(SAVED, index + 1);
                 if app.save() {
+                    self.sync_saved(app);
+                    for combo in [SAVED, SAVED_QUICK] {
+                        self.select(combo, index + 1);
+                    }
                     self.status("Набор сохранён");
-                } else if let Some(message) = &app.settings_error {
-                    self.status(message);
+                } else {
+                    app.settings.saved = previous;
+                    if let Some(message) = &app.settings_error {
+                        self.status(message);
+                    }
                 }
                 return true;
             }
@@ -3345,16 +3600,13 @@ impl Editor {
                 if app.settings.design().ornaments.get(index).is_none() {
                     return true;
                 }
+                if id == DUPLICATE {
+                    self.add_ornament(app, app.settings.design().ornaments[index].clone(), true);
+                    return true;
+                }
                 self.save_undo(app);
                 let items = &mut app.settings.design_mut().ornaments;
                 match id {
-                    DUPLICATE if items.len() < 100 => {
-                        let mut copy = items[index].clone();
-                        copy.x = (copy.x + 0.035).min(0.95);
-                        copy.y = (copy.y + 0.023).min(0.94);
-                        self.active_ornament = Some(items.len());
-                        items.push(copy);
-                    }
                     REMOVE => {
                         items.remove(index);
                         self.active_ornament = None;
@@ -3432,6 +3684,7 @@ impl Editor {
             }
             FEED => {
                 app.feed_squirrel();
+                self.status(app.settings_error.as_deref().unwrap_or(""));
                 self.sync_squirrel(app);
                 self.refresh(app);
                 return true;
@@ -3636,8 +3889,9 @@ unsafe extern "system" fn procedure(
                 };
                 ScreenToClient(window, &mut origin);
                 let in_shelf = matches!(chrome.page.get(), QUICK_PAGE | DESIGN_PAGE)
-                    && origin.x < scale(224, chrome.dpi)
-                    && (scale(59, chrome.dpi)..scale(667, chrome.dpi)).contains(&origin.y);
+                    && origin.x < scale(224, chrome.dpi.get())
+                    && (scale(59, chrome.dpi.get())..scale(667, chrome.dpi.get()))
+                        .contains(&origin.y);
                 let (brush, color) = if matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
                     (colors.field, colors.palette.field)
                 } else if in_shelf {
@@ -3696,8 +3950,15 @@ unsafe extern "system" fn procedure(
                 (true, true)
             }
             WM_TIMER if wparam == PREVIEW_TIMER => {
-                editor.render_preview(app);
+                if !app.locked {
+                    editor.render_preview(app);
+                }
                 editor.sync_preview_timer(app);
+                (true, true)
+            }
+            WM_DPICHANGED if lparam != 0 => {
+                let suggested = unsafe { *(lparam as *const RECT) };
+                editor.change_dpi(app, (wparam & 0xffff) as u32, suggested);
                 (true, true)
             }
             WM_SIZE => {

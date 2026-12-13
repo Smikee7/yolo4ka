@@ -654,7 +654,7 @@ impl Design {
                     (BerrySprig, 0.696, 0.683, 127, 10.0),
                     (Ruby, 0.386, 0.711, 117, -6.0),
                     (PearlDrop, 0.247, 0.757, 122, -8.0),
-                    (VelvetBow, 0.586, 0.789, 153, 5.0),
+                    (VelvetBow, 0.586, 0.789, 150, 5.0),
                     (CopperCone, 0.770, 0.807, 121, 10.0),
                     (MilkGlass, 0.397, 0.847, 108, -5.0),
                 ][..],
@@ -679,7 +679,7 @@ impl Design {
                     (Gold, 0.556, 0.692, 118, 6.0),
                     (NeonHeart, 0.735, 0.731, 143, 10.0),
                     (Cottage, 0.256, 0.780, 137, -8.0),
-                    (Bird, 0.476, 0.810, 151, -3.0),
+                    (Bird, 0.476, 0.810, 150, -3.0),
                     (RollerSkate, 0.637, 0.843, 143, 5.0),
                 ][..],
                 Topper::Finial,
@@ -715,7 +715,7 @@ impl Design {
             .iter()
             .map(|&(kind, x, y, size, angle)| Ornament {
                 size,
-                angle,
+                angle: (angle as f32).rem_euclid(360.0),
                 ..Ornament::new(kind, x, y)
             })
             .collect();
@@ -963,6 +963,7 @@ impl Settings {
             (
                 Self {
                     protected_source: Some(path.to_owned()),
+                    reminders_enabled: false,
                     ..Self::default()
                 },
                 Some(message),
@@ -977,6 +978,7 @@ impl Settings {
                         }
                         settings.version = 2;
                     }
+                    settings.updates.clear_incompatible_release();
                     settings.height = settings.height.clamp(MIN_HEIGHT, MAX_HEIGHT);
                     settings.saved.truncate(50);
                     for design in &mut settings.designs {
@@ -995,13 +997,23 @@ impl Settings {
                 }
                 _ => fallback("Открыто исходное оформление. Проверьте файл настроек.".into()),
             },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (Self::default(), None),
+            // Do not change the serde defaults: existing profiles without the flag
+            // must keep their schedule. Only a genuinely new profile is opt-in.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (
+                Self {
+                    reminders_enabled: false,
+                    ..Self::default()
+                },
+                None,
+            ),
             Err(error) => fallback(format!("Ошибка чтения настроек. {error}")),
         }
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if self.protected_source.as_deref() == Some(path) {
+        // A failed migration must not create settings-v2.json either: it
+        // would mask the recoverable legacy profile on the next launch.
+        if self.protected_source.is_some() {
             return Err(io::Error::other(
                 "Проверьте исходный файл настроек и перезапустите «Ёлочку».",
             ));
@@ -1059,6 +1071,18 @@ pub fn wide(text: &str) -> Vec<u16> {
 pub struct Scheduled {
     pub at: DateTime<Local>,
     pub index: usize,
+}
+
+pub fn reminder_grace() -> chrono::Duration {
+    chrono::Duration::seconds(15)
+}
+
+pub fn next_after_resume(settings: &Settings, now: DateTime<Local>) -> Option<Scheduled> {
+    // next_reminder is strictly after its input. Include the grace boundary.
+    next_reminder(
+        settings,
+        now - reminder_grace() - chrono::Duration::nanoseconds(1),
+    )
 }
 
 pub fn next_reminder(settings: &Settings, now: DateTime<Local>) -> Option<Scheduled> {
@@ -1294,6 +1318,26 @@ mod tests {
     }
 
     #[test]
+    fn resume_keeps_only_recent_reminders() {
+        let settings = Settings::default();
+        let event = local(2026, 12, 14, 16, 30, 0);
+        for delay in [0, 5, 15] {
+            assert_eq!(
+                next_after_resume(&settings, event + chrono::Duration::seconds(delay))
+                    .unwrap()
+                    .at,
+                event
+            );
+        }
+        assert_eq!(
+            next_after_resume(&settings, event + chrono::Duration::seconds(16))
+                .unwrap()
+                .at,
+            local(2026, 12, 14, 17, 0, 0)
+        );
+    }
+
+    #[test]
     fn reminders_skip_past_times_and_weekends() {
         let mut settings = Settings::default();
         let friday = local(2026, 11, 27, 12, 0, 0);
@@ -1347,12 +1391,22 @@ mod tests {
             assert!(warning.is_some());
             fallback.updates.checked_at = Some(123);
             assert!(fallback.save(&path).is_err());
+            let next_path = path.with_extension("v2.json");
+            assert!(fallback.save(&next_path).is_err());
+            assert!(!next_path.exists());
             assert_eq!(fs::read_to_string(&path).unwrap(), original);
         }
         fs::remove_file(&path).unwrap();
 
         let (settings, warning) = Settings::load(&path);
         assert!(warning.is_none());
+        assert!(!settings.reminders_enabled);
+        assert_eq!(settings.reminders.len(), 5);
+        assert!(
+            serde_json::from_str::<Settings>(r#"{"version":1}"#)
+                .unwrap()
+                .reminders_enabled
+        );
         settings.save(&path).unwrap();
         assert!(
             !fs::read_to_string(&path)
@@ -1361,6 +1415,21 @@ mod tests {
         );
         assert!(Settings::load(&path).1.is_none());
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn builtins_survive_save_and_reload_unchanged() {
+        let path = env::temp_dir().join(format!("elochka-looks-{}.json", std::process::id()));
+        for (look, _, _) in Look::ALL {
+            let mut profile = Settings::default();
+            let original = Design::preset(look);
+            *profile.design_mut() = original.clone();
+            profile.save(&path).unwrap();
+            let (loaded, warning) = Settings::load(&path);
+            assert!(warning.is_none());
+            assert_eq!(loaded.design(), &original, "{look:?}");
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

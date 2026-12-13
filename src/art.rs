@@ -11,6 +11,8 @@ use std::{
     sync::OnceLock,
 };
 mod countdown;
+mod placement;
+pub use placement::{covers_plaque, free_branch};
 mod reward_motion;
 mod stands;
 pub use countdown::{plaque, plaque_bounds};
